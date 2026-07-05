@@ -1,0 +1,851 @@
+from __future__ import annotations
+import os
+os.environ["HF_HUB_OFFLINE"] = "1"
+os.environ["TRANSFORMERS_OFFLINE"] = "1"
+
+import base64
+import io
+import json
+import textwrap
+import traceback
+from datetime import datetime
+from typing import Generator
+
+import gradio as gr
+import pandas as pd
+
+# ── Pipeline 导入 ─────────────────────────────────────────────────────────────
+from graph.pipeline import run_pipeline, run_pipeline_stream
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 工具函数
+# ═════════════════════════════════════════════════════════════════════════════
+
+STAGE_LABELS = {
+    "init":          ("初始化",   0),
+    "analyst_done":  ("问题分析", 1),
+    "modeler_done":  ("建模方案", 2),
+    "coder_done":    ("求解代码", 3),
+    "writer_done":   ("论文写作", 4),
+}
+
+STAGE_ORDER = ["init", "analyst_done", "modeler_done", "coder_done", "writer_done"]
+
+
+def _progress_html(current_stage: str, needs_review: bool) -> str:
+    """顶部进度条 HTML - Gemini 扁平化胶囊风格化包装 (Light 模式)"""
+    steps = [
+        ("问题分析", "analyst_done"),
+        ("建模方案", "modeler_done"),
+        ("求解代码", "coder_done"),
+        ("论文写作", "writer_done"),
+    ]
+    current_idx = STAGE_ORDER.index(current_stage) if current_stage in STAGE_ORDER else 0
+
+    items = []
+    for i, (label, stage) in enumerate(steps):
+        stage_idx = STAGE_ORDER.index(stage)
+        if stage_idx < current_idx:
+            cls = "step done"
+            icon = '<span class="g-icon"></span>'
+        elif stage_idx == current_idx:
+            cls = "step active"
+            icon = '<span class="g-icon pulse"></span>'
+        else:
+            cls = "step pending"
+            icon = '<span class="g-icon empty"></span>'
+        items.append(f'<div class="{cls}">{icon}<span class="lbl">{label}</span></div>')
+
+    warn = ""
+    if needs_review:
+        warn = '<div class="warn">降级断点异常</div>'
+
+    return f"""
+<div class="progress-bar">
+    <div class="steps-wrapper">{''.join(items)}</div>
+    {warn}
+</div>
+"""
+
+
+def _safe_get(d: dict, *keys, default=None):
+    """多级 .get，任意层为 None / {} 都返回 default"""
+    cur = d
+    for k in keys:
+        if not isinstance(cur, dict):
+            return default
+        cur = cur.get(k, default)
+        if cur is None:
+            return default
+    return cur
+
+
+def _list_to_df(lst: list[str], col: str = "内容") -> pd.DataFrame:
+    return pd.DataFrame({col: lst or []})
+
+
+def _models_to_df(models: list[dict]) -> pd.DataFrame:
+    cols = ["name", "applicable_to", "reason", "limitation", "reference_source"]
+    if not models:
+        return pd.DataFrame(columns=cols)
+    df = pd.DataFrame(models)
+    for c in cols:
+        if c not in df.columns:
+            df[c] = ""
+    return df[cols].rename(columns={
+        "name": "模型名称", "applicable_to": "适用小问",
+        "reason": "推荐理由", "limitation": "局限性",
+        "reference_source": "文献来源",
+    })
+
+
+def _b64_to_pil_html(b64_str: str) -> str:
+    """将 base64 图片压缩后转为 <img> HTML，限制分辨率与质量以避免大图传输失败"""
+    MAX_WIDTH = 800   # 超过此宽度等比缩小
+    JPEG_QUALITY = 88 # 保留足够清晰度（坐标轴/公式不模糊）
+
+    try:
+        from PIL import Image
+        data = base64.b64decode(b64_str)
+        img = Image.open(io.BytesIO(data))
+
+        # 等比缩小：宽度超限才缩，不放大小图
+        if img.width > MAX_WIDTH:
+            ratio = MAX_WIDTH / img.width
+            img = img.resize(
+                (MAX_WIDTH, int(img.height * ratio)),
+                Image.LANCZOS,
+            )
+
+        # RGBA / 调色板模式 → RGB，透明区域填白，避免转 JPEG 后变黑
+        if img.mode in ("RGBA", "P"):
+            bg = Image.new("RGB", img.size, (255, 255, 255))
+            mask = img.split()[-1] if img.mode == "RGBA" else None
+            bg.paste(img, mask=mask)
+            img = bg
+        elif img.mode != "RGB":
+            img = img.convert("RGB")
+
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=JPEG_QUALITY, optimize=True)
+        enc = base64.b64encode(buf.getvalue()).decode()
+        return f'<div class="img-container"><img src="data:image/jpeg;base64,{enc}"></div>'
+    except Exception:
+        return "<p class='error-msg'>图像数据解码失败</p>"
+
+
+def _export_markdown(state: dict) -> str:
+    """把 writer_result 导出为 Markdown 字符串"""
+    out = state.get("writer_result", {}).get("output", {})
+    if not out:
+        return "# （Writer 结果为空）"
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M")
+    parts = [
+        f"<!-- 导出时间：{ts} -->\n",
+        "## 摘要\n",
+        out.get("abstract", ""),
+        "\n\n## 假设与符号说明\n",
+        out.get("assumptions_section", ""),
+        "\n\n## 结果分析\n",
+        out.get("result_analysis", ""),
+    ]
+    return "\n".join(parts)
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Pipeline 运行（流式更新 UI）
+# ═════════════════════════════════════════════════════════════════════════════
+
+def run_and_update(
+    problem_text: str,
+    current_state: dict,
+    initial_state: dict | None = None,
+) -> Generator:
+    if current_state is None:
+        current_state = {}
+    if not problem_text.strip():
+        yield (
+            _progress_html("init", False),
+            gr.update(value="请输入赛题文本"),
+            *([gr.update()] * 17),
+            current_state,
+        )
+        return
+
+    yield (
+        _progress_html("init", False),
+        gr.update(value="⏳ 正在运行 Pipeline，请稍候…"),
+        *([gr.update()] * 17),
+        current_state,
+    )
+
+    try:
+        stream = run_pipeline_stream(problem_text, initial_state=initial_state)
+    except Exception:
+        err = traceback.format_exc()
+        yield (
+            _progress_html("init", True),
+            gr.update(value=f"❌ Pipeline 崩溃（未被降级捕获）:\n{err}"),
+            *([gr.update()] * 17),
+            current_state,
+        )
+        return
+
+    state = current_state
+    try:
+        for state in stream:
+            stage  = state.get("current_stage", "init")
+            review = state.get("needs_review", False)
+
+            a_out    = _safe_get(state, "analyst_result", "output", default={})
+            df_obj   = _list_to_df(_safe_get(a_out, "objectives",    default=[]), "目标")
+            df_con   = _list_to_df(_safe_get(a_out, "constraints",   default=[]), "约束")
+            df_var   = _list_to_df(_safe_get(a_out, "key_variables", default=[]), "关键变量")
+            raw_subs = _safe_get(a_out, "sub_questions", default=[])
+            if raw_subs:
+                import pandas as pd
+                df_subq = pd.DataFrame([
+                    {"编号": i + 1, "小问描述": s if isinstance(s, str) else s.get("description", str(s))}
+                    for i, s in enumerate(raw_subs)
+                ])
+            else:
+                import pandas as pd
+                df_subq = pd.DataFrame({"编号": [], "小问描述": []})
+
+            m_out    = _safe_get(state, "modeler_result", "output", default={})
+            df_model = _models_to_df(_safe_get(m_out, "recommended_models", default=[]))
+
+            c_out     = _safe_get(state, "coder_result", "output", default={})
+            sub_res   = _safe_get(c_out, "numerical_results", default={})
+            sub_list  = _safe_get(c_out, "sub_results",       default=[])
+            code_md   = _build_code_markdown(sub_list)
+            plots     = _safe_get(c_out, "plots", default=[])
+            image_b64 = _safe_get(c_out, "image_base64", default="")
+            plot_html = _b64_to_pil_html(image_b64) if image_b64 else (
+                "".join(_b64_to_pil_html(p) for p in plots[:6]) if plots else
+                "<p style='color:#71717a; font-size:13px; text-align:center; padding:30px 0;'>暂无图表数据</p>"
+            )
+
+            w_out    = _safe_get(state, "writer_result", "output", default={})
+            abstract = _safe_get(w_out, "abstract",            default="（空）")
+            assume   = _safe_get(w_out, "assumptions_section", default="（空）")
+            result_a = _safe_get(w_out, "result_analysis",     default="（空）")
+
+            log_text = _build_log(state)
+            md_path = _write_export(state) if stage == "writer_done" else None
+
+            yield (
+                _progress_html(stage, review),
+                gr.update(value=_status_text(state)),
+                df_subq,
+                df_obj,
+                df_con,
+                df_var,
+                df_model,
+                code_md,
+                json.dumps(sub_res, ensure_ascii=False, indent=2) if sub_res else "{}",
+                plot_html,
+                abstract,
+                assume,
+                result_a,
+                md_path,
+                log_text,
+                gr.update(value=""),
+                gr.update(value=""),
+                gr.update(value=""),
+                gr.update(value=""),
+                state,
+            )
+    except Exception:
+        err = traceback.format_exc()
+        yield (
+            _progress_html("init", True),
+            gr.update(value=f"❌ Pipeline 崩溃（未被降级捕获）:\n{err}"),
+            *([gr.update()] * 17),
+            state,
+        )
+
+
+def _build_code_markdown(sub_list: list[dict]) -> str:
+    if not sub_list:
+        return "（无代码输出）"
+    parts = []
+    for item in sub_list:
+        q = item.get("sub_q", "?")
+        code = item.get("code", "")
+        out  = item.get("output", "")
+        parts.append(f"<div class='code-card'><h3>Question {q}</h3>\n```python\n{code}\n```\n<p class='output-title'>控制台输出：</p>\n<code>{out}</code></div>")
+    return "\n".join(parts)
+
+
+def _status_text(state: dict) -> str:
+    stage  = state.get("current_stage", "init")
+    review = state.get("needs_review", False)
+    label  = STAGE_LABELS.get(stage, ("未知", -1))[0]
+    suffix = "  |  异常降级" if review else "  |  Pipeline 正常"
+    return f"节点状态: {label} {suffix}"
+
+
+def _build_log(state: dict) -> str:
+    lines = [
+        f"TIMESTAMP: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        f"LAST_STAGE: {state.get('current_stage')}",
+        f"NEEDS_REVIEW: {state.get('needs_review')}",
+        "",
+        "─── ERROR LOG TRACE ───",
+    ]
+    for e in state.get("error_log") or []:
+        lines.append(f"[{e.get('stage')}] {e.get('error', '')[:300]}")
+    if not state.get("error_log"):
+        lines.append("(No logs or warnings registered)")
+    lines += ["", "─── METADATA GRAPH STATE ───",
+              json.dumps({k: v for k, v in state.items() if k != "error_log"},
+                         ensure_ascii=False, indent=2, default=str)]
+    return "\n".join(lines)
+
+
+def _write_export(state: dict) -> str | None:
+    content = _export_markdown(state)
+    path = "/tmp/mathagent_writer_output.md"
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+        return path
+    except Exception:
+        return None
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 预填回调与干预回调
+# ═════════════════════════════════════════════════════════════════════════════
+
+def prefill_analyst(state: dict):
+    if state is None:
+        state = {}
+    a_out    = _safe_get(state, "analyst_result", "output", default={})
+    obj_text = "\n".join(_safe_get(a_out, "objectives",  default=[]))
+    con_text = "\n".join(_safe_get(a_out, "constraints", default=[]))
+    return gr.update(value=obj_text), gr.update(value=con_text)
+
+
+def prefill_modeler(state: dict):
+    if state is None:
+        state = {}
+    m_out  = _safe_get(state, "modeler_result", "output", default={})
+    models = _safe_get(m_out, "recommended_models", default=[])
+    return gr.update(value=json.dumps(models, ensure_ascii=False, indent=2))
+
+
+def prefill_coder(state: dict):
+    if state is None:
+        state = {}
+    c_out    = _safe_get(state, "coder_result", "output", default={})
+    sub_list = _safe_get(c_out, "sub_results", default=[])
+    ids      = ",".join(str(item.get("sub_q", "")) for item in sub_list)
+    return gr.update(value=ids)
+
+
+def rerun_from_analyst(override_obj: str, override_con: str, state: dict) -> Generator:
+    if state is None:
+        state = {}
+    problem_text = state.get("problem_text", "")
+    feedback: dict = {"after_analyst": {}}
+    if override_obj.strip():
+        feedback["after_analyst"]["objectives"] = [l.strip() for l in override_obj.splitlines() if l.strip()]
+    if override_con.strip():
+        feedback["after_analyst"]["constraints"] = [l.strip() for l in override_con.splitlines() if l.strip()]
+    new_state = dict(state)
+    if feedback["after_analyst"]:
+        new_state.setdefault("analyst_result", {})
+        new_state["analyst_result"].setdefault("output", {})
+        new_state["analyst_result"]["output"].update(feedback["after_analyst"])
+    new_state["current_stage"] = "analyst_done"
+    yield from run_and_update(problem_text, new_state, initial_state=new_state)
+
+
+def rerun_from_modeler(override_models: str, state: dict) -> Generator:
+    if state is None:
+        state = {}
+    problem_text = state.get("problem_text", "")
+    new_state = dict(state)
+    if override_models.strip():
+        try:
+            models = json.loads(override_models)
+            new_state.setdefault("modeler_result", {})
+            new_state["modeler_result"].setdefault("output", {})
+            new_state["modeler_result"]["output"]["recommended_models"] = models
+        except json.JSONDecodeError:
+            pass
+    new_state["current_stage"] = "modeler_done"
+    yield from run_and_update(problem_text, new_state, initial_state=new_state)
+
+
+def rerun_from_coder(override_rerun: str, state: dict) -> Generator:
+    if state is None:
+        state = {}
+    problem_text = state.get("problem_text", "")
+    new_state = dict(state)
+    if override_rerun.strip():
+        try:
+            rerun_ids = {int(x.strip()) for x in override_rerun.split(",") if x.strip().isdigit()}
+            sub_res = _safe_get(new_state, "coder_result", "output", "sub_results", default=[])
+            filtered = [r for r in sub_res if r.get("sub_q") not in rerun_ids]
+            new_state.setdefault("coder_result", {})
+            new_state["coder_result"].setdefault("output", {})
+            new_state["coder_result"]["output"]["sub_results"] = filtered
+        except Exception:
+            pass
+    new_state["current_stage"] = "coder_done"
+    yield from run_and_update(problem_text, new_state, initial_state=new_state)
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# UI 核心风格：Google Gemini Light 极致纯净白、温润浅灰调色板
+# ═════════════════════════════════════════════════════════════════════════════
+
+CSS = """
+/* ── 全局核心变量与字体 ────────────────────── */
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap');
+
+:root, body, .gradio-container {
+    --bg-main: #f8f9fa !important;                 /* Gemini 经典的柔软浅灰蓝底色 */
+    --bg-surface: #ffffff !important;              /* 核心画布/卡片：纯白浮现 */
+    --bg-surface-variant: #f1f3f4 !important;      /* 浅灰过渡层，用于表格表头 */
+    --border-color: #e0e3e9 !important;            /* 极其干净精致的浅银灰线条 */
+    --text-primary: #1f1f1f !important;            /* 深黑炭灰主文字 */
+    --text-secondary: #5f6368 !important;          /* 次要文本/未激活文字 */
+    --color-primary: #1a73e8 !important;           /* Google 标志性 Light 蓝 */
+    --color-primary-hover: #1557b0 !important;
+    --color-warn: #d93025 !important;              /* 浅色系干预红 */
+    --font-sans: 'Inter', 'Noto Sans SC', sans-serif !important;
+    --font-mono: 'JetBrains Mono', monospace !important;
+    
+    background-color: var(--bg-main) !important;
+    font-family: var(--font-sans) !important;
+    color: var(--text-primary) !important;
+}
+
+/* 移除 Gradio 内置的阴影和旧感边框 */
+.shadow-sm, .card { box-shadow: none !important; border: none !important; }
+
+/* ── 顶部框架与状态栏 ────────────────────── */
+.header-container {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    border-bottom: 1px solid var(--border-color);
+    padding-bottom: 16px;
+    margin-bottom: 20px;
+}
+.brand-title {
+    font-size: 20px;
+    font-weight: 600;
+    color: var(--text-primary);
+    letter-spacing: -0.3px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+.brand-title span {
+    font-size: 12px;
+    font-weight: 400;
+    color: var(--text-secondary);
+    background: var(--bg-surface-variant);
+    padding: 2px 8px;
+    border-radius: 4px;
+    border: 1px solid var(--border-color);
+}
+
+/* ── 仿 Gemini 线性进度条 ── */
+.progress-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-color);
+    border-radius: 24px;
+    padding: 6px 16px;
+    margin-bottom: 24px;
+    box-shadow: 0 1px 2px rgba(0,0,0,0.02) !important;
+}
+.steps-wrapper { display: flex; align-items: center; gap: 24px; }
+.step { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text-secondary); }
+.step.done { color: var(--color-primary); }
+.step.active { color: var(--text-primary); font-weight: 500; }
+.g-icon { width: 6px; height: 6px; border-radius: 50%; display: inline-block; background: #c4c7c5; }
+.step.done .g-icon { background: var(--color-primary); }
+.step.active .g-icon { background: var(--color-primary); box-shadow: 0 0 6px var(--color-primary); }
+.step.active .g-icon.pulse { animation: g-pulse 1.6s infinite alternate; }
+@keyframes g-pulse { 0% { opacity: 0.5; } 100% { opacity: 1; } }
+.step.pending .g-icon { background: transparent; border: 1px solid var(--text-secondary); }
+.warn { color: var(--color-warn); font-size: 12px; border-left: 1px solid var(--border-color); padding-left: 16px; }
+
+/* ── 双栏横向布局精修 ────────────────────── */
+.sidebar-panel {
+    background: var(--bg-surface) !important;
+    border: 1px solid var(--border-color) !important;
+    border-radius: 16px !important;
+    padding: 20px !important;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.02) !important;
+}
+.workspace-tabs {
+    background: transparent !important;
+    border: none !important;
+}
+
+/* ── Gradio 组件重塑 (Inputs, Textboxes) ── */
+.block.py-2 { padding: 0 !important; margin-bottom: 14px !important; }
+textarea, input[type="text"] {
+    background-color: #ffffff !important;
+    border: 1px solid var(--border-color) !important;
+    color: var(--text-primary) !important;
+    border-radius: 8px !important;
+    font-family: var(--font-sans) !important;
+    font-size: 13.5px !important;
+    padding: 10px 12px !important;
+    box-shadow: inset 0 1px 2px rgba(0,0,0,0.02) !important;
+}
+textarea:focus, input[type="text"]:focus {
+    border-color: var(--color-primary) !important;
+    box-shadow: 0 0 0 1px var(--color-primary) !important;
+}
+.gr-label {
+    font-size: 12px !important;
+    color: var(--text-secondary) !important;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    margin-bottom: 6px !important;
+}
+
+/* ── 状态栏特定显示区域 ── */
+#status-display-box textarea {
+    background: transparent !important;
+    border: none !important;
+    padding: 0 !important;
+    font-size: 13px !important;
+    color: var(--color-primary) !important;
+    font-weight: 500;
+    box-shadow: none !important;
+}
+
+/* ── 按钮升级 ────────────────── */
+.btn-primary {
+    background-color: var(--color-primary) !important;
+    color: #ffffff !important;
+    font-weight: 500 !important;
+    font-size: 14px !important;
+    border-radius: 20px !important;
+    border: none !important;
+    padding: 10px 24px !important;
+    transition: background-color 0.2s;
+}
+.btn-primary:hover { background-color: var(--color-primary-hover) !important; }
+.btn-warn {
+    background-color: transparent !important;
+    border: 1px solid var(--color-warn) !important;
+    color: var(--color-warn) !important;
+    font-size: 12px !important;
+    border-radius: 6px !important;
+    padding: 6px 12px !important;
+}
+.btn-warn:hover { background-color: rgba(217, 48, 37, 0.04) !important; }
+
+/* ── Tab 导航优雅化 ───────────────────────── */
+.tab-nav {
+    border-bottom: 1px solid var(--border-color) !important;
+    gap: 8px !important;
+    margin-bottom: 16px !important;
+}
+.tab-nav button {
+    background: transparent !important;
+    border: none !important;
+    color: var(--text-secondary) !important;
+    font-size: 13.5px !important;
+    font-weight: 400 !important;
+    padding: 8px 16px !important;
+    border-radius: 20px !important;
+    margin-bottom: -1px;
+}
+.tab-nav button.selected {
+    color: var(--color-primary) !important;
+    background: rgba(26, 115, 232, 0.08) !important;
+    font-weight: 500 !important;
+}
+
+/* ── Dataframe 数据表格美化 ────────────────── */
+.dataframe {
+    border: 1px solid var(--border-color) !important;
+    border-radius: 8px !important;
+    overflow: hidden !important;
+    background: var(--bg-surface) !important;
+}
+.dataframe table { width: 100% !important; border-collapse: collapse !important; }
+.dataframe thead th {
+    background: var(--bg-surface-variant) !important;
+    color: var(--text-primary) !important;
+    font-weight: 500 !important;
+    font-size: 12px !important;
+    border-bottom: 1px solid var(--border-color) !important;
+    padding: 10px 12px !important;
+}
+.dataframe tbody td {
+    padding: 10px 12px !important;
+    font-size: 13px !important;
+    color: var(--text-primary) !important;
+    border-bottom: 1px solid var(--border-color) !important;
+}
+
+/* ── Accordion 干预机制折叠面板 ─────────────── */
+.intervention {
+    border: 1px dashed var(--border-color) !important;
+    background: var(--bg-main) !important;
+    border-radius: 8px !important;
+    margin-top: 24px !important;
+}
+.intervention details summary {
+    font-size: 12.5px !important;
+    color: var(--color-warn) !important;
+    padding: 10px 14px !important;
+    font-weight: 500;
+}
+
+/* ── 代码块结构美化 ────────────────────────── */
+.code-card {
+    background: #f8f9fa;
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    padding: 16px;
+    margin-bottom: 16px;
+}
+.code-card h3 { font-size: 14px; color: var(--color-primary); margin: 0 0 10px 0; font-weight: 500; }
+code, pre, .code-block, .output-title {
+    font-family: var(--font-mono) !important;
+    font-size: 12.5px !important;
+}
+.output-title { color: var(--text-secondary); margin-top: 12px; margin-bottom: 4px; font-size: 12px; }
+
+/* ── 图表容器 ── */
+.img-container {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    padding: 12px;
+    display: inline-block;
+    max-width: 100%;
+}
+.img-container img { border-radius: 4px; display: block; }
+
+/* ── 日志区 ── */
+#log-terminal textarea {
+    font-family: var(--font-mono) !important;
+    background-color: #1e1e1e !important;
+    color: #f8f9fa !important;
+    font-size: 12px !important;
+    line-height: 1.5 !important;
+}
+"""
+
+DEMO_PROBLEM = textwrap.dedent("""\
+    生产计划优化
+    某工厂生产两种产品 A 和 B。
+    
+    每生产 1 件 A 需要 2 小时加工、1 小时装配，利润 40 元。
+    
+    每生产 1 件 B 需要 1 小时加工、2 小时装配，利润 30 元。
+    
+    每天总加工时间不超过 100 小时，总装配时间不超过 80 小时。
+    
+    问：每天应生产 A 和 B 各多少件，才能使总利润最大？
+""")
+
+
+def build_app() -> gr.Blocks:
+    with gr.Blocks(title="MathAgent Console") as demo:
+
+        # ── 顶部框架 ────────────────────────────────────────────────────────
+        with gr.Row(elem_classes=["header-container"]):
+            gr.HTML("""
+            <div class="brand-title">
+              MathAgent <span>CUMCM Workbench</span>
+            </div>
+            """)
+            status_box = gr.Textbox(
+                label="", interactive=False,
+                value="Workbench Ready",
+                elem_id="status-display-box"
+            )
+
+        # ── 线性进度条 ──────────────────────────────────────────────────────
+        progress_html = gr.HTML(_progress_html("init", False))
+
+        # ── 全局 State ──────────────────────────────────────────────────────
+        app_state = gr.State(value={})
+
+        # ── 桌面端横向双栏栅格系统 ──────────────────────────────────────────
+        with gr.Row(equal_height=False):
+            
+            # 【左控制栏】 - 宽度占比 1/4 (scale=1)
+            with gr.Column(scale=1, elem_classes=["sidebar-panel"]):
+                problem_input = gr.Textbox(
+                    label="Problem Text Input",
+                    placeholder="粘贴赛题完整文本描述...",
+                    lines=14,
+                    value=DEMO_PROBLEM,
+                )
+                btn_run = gr.Button("Execute Pipeline", variant="primary", elem_classes=["btn-primary"])
+
+            # 【右侧主画布】 - 宽度占比 3/4 (scale=3)
+            with gr.Column(scale=3, elem_classes=["workspace-tabs"]):
+                with gr.Tabs():
+
+                    # ── Tab 1：问题分析 ──────────────────────────────────────────────
+                    with gr.Tab("Analysis"):
+                        df_sub_questions = gr.Dataframe(label="子问题拆解", interactive=False, wrap=True)
+                        with gr.Row():
+                            df_objectives  = gr.Dataframe(label="决策优化目标",  interactive=False, wrap=True)
+                            df_constraints = gr.Dataframe(label="显隐式约束条件",  interactive=False, wrap=True)
+                        df_variables = gr.Dataframe(label="关键特征变量域", interactive=False, wrap=True)
+
+                        with gr.Accordion("Intervention: Modeler Breakpoint Override", open=False, elem_classes=["intervention"]):
+                            btn_prefill_analyst  = gr.Button("Fetch Current Analytical State", size="sm")
+                            override_objectives  = gr.Textbox(label="覆盖优化目标 (Per line)", lines=3)
+                            override_constraints = gr.Textbox(label="覆盖约束条件 (Per line)", lines=3)
+                            btn_rerun_analyst = gr.Button("Apply & Rerun Modeler", elem_classes=["btn-warn"])
+
+                    # ── Tab 2：建模方案 ──────────────────────────────────────────────
+                    with gr.Tab("Modeling Strategy"):
+                        df_models = gr.Dataframe(label="算法与模型架构推荐列表", interactive=False, wrap=True)
+
+                        with gr.Accordion("Intervention: Coder Breakpoint Override", open=False, elem_classes=["intervention"]):
+                            btn_prefill_modeler = gr.Button("Fetch Current Model JSON", size="sm")
+                            gr.Markdown('''格式规范：`[{"name":"...","applicable_to":"...","reason":"...","limitation":"...","reference_source":"..."}]`''')
+                            override_models   = gr.Textbox(label="输入重构模型列表 JSON", lines=5)
+                            btn_rerun_modeler = gr.Button("Apply & Rerun Coder", elem_classes=["btn-warn"])
+
+                    # ── Tab 3：求解代码 ──────────────────────────────────────────────
+                    with gr.Tab("Execution Code"):
+                        code_display  = gr.Markdown(label="算法实现源码与断点打印")
+                        json_numerical = gr.Textbox(label="数值矩阵结果数据", lines=8, interactive=False)
+                        plot_html = gr.HTML("<p style='color:#71717a; font-size:13px;'>等待内核生成可视化图表...</p>")
+
+                        with gr.Accordion("Intervention: Target Task Recalibration", open=False, elem_classes=["intervention"]):
+                            btn_prefill_coder = gr.Button("Select All Question Sub-indices", size="sm")
+                            override_rerun  = gr.Textbox(label="指定重算的小问索引 (例如 1,3)")
+                            btn_rerun_coder = gr.Button("Re-execute Selected Index", elem_classes=["btn-warn"])
+
+                    # ── Tab 4：论文写作 ──────────────────────────────────────────────
+                    with gr.Tab("Manuscript"):
+                        txt_abstract         = gr.Textbox(label="Abstract / 摘要",       lines=6,  interactive=False)
+                        txt_assumptions      = gr.Textbox(label="Assumptions & Notations / 假设与符号说明", lines=8, interactive=False)
+                        txt_result_analysis  = gr.Textbox(label="Results & Discussion / 结果分析与讨论",   lines=10, interactive=False)
+                        file_export = gr.Textbox(visible=False)
+                        btn_copy_paper = gr.Button("Copy Entire Manuscript to Clipboard", variant="secondary")
+                        copy_status = gr.HTML("")
+
+                    # ── Tab 5：运行日志 ──────────────────────────────────────────────
+                    with gr.Tab("Console Logs"):
+                        log_box = gr.Textbox(
+                            label="Kernel Internal Logging", lines=24, interactive=False,
+                            value="(System dormant. Awaiting pipeline execution...)",
+                            elem_id="log-terminal"
+                        )
+
+        # ── 输出列表 ────────────────────────────────────────────────────────
+        _outputs = [
+            progress_html,       # 0
+            status_box,          # 1
+            df_sub_questions,    # 2
+            df_objectives,       # 3
+            df_constraints,      # 4
+            df_variables,        # 5
+            df_models,           # 6
+            code_display,        # 7
+            json_numerical,      # 8
+            plot_html,           # 9
+            txt_abstract,        # 10
+            txt_assumptions,     # 11
+            txt_result_analysis, # 12
+            file_export,         # 13
+            log_box,             # 14
+            override_objectives, # 15
+            override_constraints,# 16
+            override_models,     # 17
+            override_rerun,      # 18
+            app_state,           # 19
+        ]
+
+        # ── 事件绑定 ────────────────────────────────────────────────────────
+        btn_run.click(
+            fn=run_and_update,
+            inputs=[problem_input, app_state],
+            outputs=_outputs,
+        )
+
+        btn_rerun_analyst.click(
+            fn=rerun_from_analyst,
+            inputs=[override_objectives, override_constraints, app_state],
+            outputs=_outputs,
+        )
+
+        btn_rerun_modeler.click(
+            fn=rerun_from_modeler,
+            inputs=[override_models, app_state],
+            outputs=_outputs,
+        )
+
+        btn_rerun_coder.click(
+            fn=rerun_from_coder,
+            inputs=[override_rerun, app_state],
+            outputs=_outputs,
+        )
+
+        btn_prefill_analyst.click(
+            fn=prefill_analyst,
+            inputs=[app_state],
+            outputs=[override_objectives, override_constraints],
+        )
+
+        btn_prefill_modeler.click(
+            fn=prefill_modeler,
+            inputs=[app_state],
+            outputs=[override_models],
+        )
+
+        btn_prefill_coder.click(
+            fn=prefill_coder,
+            inputs=[app_state],
+            outputs=[override_rerun],
+        )
+
+        btn_copy_paper.click(
+            fn=None,
+            inputs=[txt_abstract, txt_assumptions, txt_result_analysis],
+            outputs=[copy_status],
+            js="""
+(abstract, assumptions, result_analysis) => {
+    const full = [
+        "## 摘要\\n" + abstract,
+        "## 假设与符号说明\\n" + assumptions,
+        "## 结果分析\\n" + result_analysis,
+    ].join("\\n\\n");
+    navigator.clipboard.writeText(full).then(() => {
+        return '<span style="color:#1a73e8; font-size:13px; margin-top:8px; display:block;">Content copied to clipboard successfully.</span>';
+    }).catch(() => {
+        return '<span style="color:#d93025; font-size:13px; margin-top:8px; display:block;">Copy failed. Please manually select and copy text.</span>';
+    });
+}
+""",
+        )
+
+    return demo
+
+
+if __name__ == "__main__":
+    app = build_app()
+    app.launch(
+        server_name="127.0.0.1",
+        server_port=7860,
+        share=False,
+        show_error=True,
+        css=CSS,
+    )
