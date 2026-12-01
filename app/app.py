@@ -10,6 +10,18 @@ if str(ROOT) not in sys.path:
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 
+# 确保本地回环地址（Gradio 自检 startup-events）绕过系统 HTTP/ALL_PROXY 代理
+_no_proxy_items = [
+    item.strip()
+    for item in os.environ.get("NO_PROXY", os.environ.get("no_proxy", "")).split(",")
+    if item.strip()
+]
+for _local_host in ("127.0.0.1", "localhost", "::1"):
+    if _local_host not in _no_proxy_items:
+        _no_proxy_items.append(_local_host)
+os.environ["NO_PROXY"] = ",".join(_no_proxy_items)
+os.environ["no_proxy"] = os.environ["NO_PROXY"]
+
 import base64
 import io
 import json
