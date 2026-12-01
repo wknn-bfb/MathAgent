@@ -1,0 +1,1 @@
+"""MathAgent FastAPI service package."""
