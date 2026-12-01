@@ -2,21 +2,28 @@
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, FileText, Sparkles } from "lucide-react";
+import AnalysisView from "@/components/AnalysisView";
 import ByokDrawer from "@/components/ByokDrawer";
+import CoderView from "@/components/CoderView";
+import ModelerView from "@/components/ModelerView";
 import Sidebar from "@/components/Sidebar";
+import TerminalDrawer from "@/components/TerminalDrawer";
 import TopControlBar, { type WorkspaceTab } from "@/components/TopControlBar";
+import WriterView from "@/components/WriterView";
 import {
   cancelPipeline,
   cloneSession,
   createSession,
   createSessionFromPreset,
   deleteSession,
+  exportSessionBundle,
   fetchPresets,
   fetchSession,
   fetchSessions,
   resolveSseUrl,
   resumePipeline,
   startRunPipeline,
+  updateManuscript,
   updateSession,
   uploadSessionFiles,
 } from "@/lib/api";
@@ -27,12 +34,31 @@ import {
   saveLlmConfig,
 } from "@/lib/llmConfig";
 import type {
+  AnalystOutput,
   ExecutionMode,
+  HumanFeedback,
   LlmConfigState,
+  ModelerOutput,
   PresetItem,
   Session,
   SessionSummary,
+  WriterOutput,
 } from "@/types/mathagent";
+
+function stageToTab(stage?: string): WorkspaceTab {
+  switch (stage) {
+    case "analyst_done":
+      return "analyst";
+    case "modeler_done":
+      return "modeler";
+    case "coder_done":
+      return "coder";
+    case "writer_done":
+      return "writer";
+    default:
+      return "problem";
+  }
+}
 
 export default function HomePage() {
   const [presets, setPresets] = useState<PresetItem[]>([]);
@@ -49,7 +75,6 @@ export default function HomePage() {
 
   const eventSourceRef = useRef<EventSource | null>(null);
 
-  // Load saved BYOK config from localStorage once on mount
   useEffect(() => {
     setLlmConfig(loadLlmConfig());
   }, []);
@@ -65,14 +90,16 @@ export default function HomePage() {
     return list;
   }, []);
 
-  const openSession = useCallback(async (sessionId: string) => {
+  const openSession = useCallback(async (sessionId: string, jumpToStageTab = false) => {
     const { session } = await fetchSession(sessionId);
     setCurrentSession(session);
     setProblemDraft(session.problem_text || "");
     setExecutionMode(session.execution_mode || "auto");
+    if (jumpToStageTab) {
+      setActiveTab(stageToTab(session.current_stage));
+    }
   }, []);
 
-  // Initial load: presets + sessions (or create a default lp_production session if empty)
   useEffect(() => {
     let cancelled = false;
     (async () => {
@@ -82,7 +109,7 @@ export default function HomePage() {
         setPresets(presetList);
         setSessions(sessionList);
         if (sessionList.length > 0) {
-          await openSession(sessionList[0].id);
+          await openSession(sessionList[0].id, true);
         } else if (presetList.length > 0) {
           const created = await createSessionFromPreset(presetList[0].id);
           if (cancelled) return;
@@ -105,7 +132,6 @@ export default function HomePage() {
     };
   }, [openSession, refreshSessionsList]);
 
-  // SSE subscription while a session run is active
   const attachSse = useCallback(
     (sessionId: string) => {
       if (eventSourceRef.current) {
@@ -126,13 +152,14 @@ export default function HomePage() {
               : prev,
           );
         } catch {
-          // ignore malformed SSE log line
+          // ignore
         }
       });
 
-      const handleStatePayload = (raw: string, nextStatus?: string) => {
+      const handleStatePayload = (raw: string, nextStatus?: Session["status"], autoSwitch = true) => {
         try {
           const data = JSON.parse(raw);
+          const nextStage = data.current_stage || data.state?.current_stage;
           setCurrentSession((prev) => {
             if (!prev || prev.id !== sessionId) return prev;
             const st = data.state || prev.state;
@@ -140,10 +167,13 @@ export default function HomePage() {
               ...prev,
               state: st,
               status: nextStatus || data.status || st.status || prev.status,
-              current_stage: data.current_stage || st.current_stage || prev.current_stage,
+              current_stage: nextStage || prev.current_stage,
               metrics: data.metrics || st.metrics || prev.metrics,
             };
           });
+          if (autoSwitch && nextStage) {
+            setActiveTab(stageToTab(nextStage));
+          }
         } catch {
           // ignore
         }
@@ -152,11 +182,11 @@ export default function HomePage() {
       es.addEventListener("state", (ev) => handleStatePayload((ev as MessageEvent).data));
       es.addEventListener("paused", (ev) => {
         handleStatePayload((ev as MessageEvent).data, "paused");
-        refreshSessionsList();
+        refreshSessionsList().catch(() => {});
       });
       es.addEventListener("cancelled", (ev) => {
-        handleStatePayload((ev as MessageEvent).data, "cancelled");
-        refreshSessionsList();
+        handleStatePayload((ev as MessageEvent).data, "cancelled", false);
+        refreshSessionsList().catch(() => {});
       });
       es.addEventListener("error", (ev) => {
         const raw = (ev as MessageEvent).data;
@@ -165,14 +195,14 @@ export default function HomePage() {
             const data = JSON.parse(raw);
             if (data.message) setErrorBanner(data.message);
           } catch {
-            // network close triggers native error event without data
+            // native SSE close
           }
         }
       });
       es.addEventListener("done", () => {
         es.close();
         eventSourceRef.current = null;
-        openSession(sessionId).catch(() => {});
+        openSession(sessionId, false).catch(() => {});
         refreshSessionsList().catch(() => {});
       });
     },
@@ -207,6 +237,7 @@ export default function HomePage() {
     const cloned = await cloneSession(sessionId);
     setCurrentSession(cloned);
     setProblemDraft(cloned.problem_text || "");
+    setActiveTab(stageToTab(cloned.current_stage));
     await refreshSessionsList();
   };
 
@@ -215,7 +246,7 @@ export default function HomePage() {
     const list = await refreshSessionsList();
     if (currentSession?.id === sessionId) {
       if (list.length > 0) {
-        await openSession(list[0].id);
+        await openSession(list[0].id, true);
       } else {
         setCurrentSession(null);
         setProblemDraft("");
@@ -247,6 +278,7 @@ export default function HomePage() {
         execution_mode: executionMode,
       });
       setCurrentSession(updated);
+      await refreshSessionsList();
     }
   };
 
@@ -268,15 +300,22 @@ export default function HomePage() {
     }
   };
 
-  const handleResumeNext = async () => {
+  const triggerResume = async (
+    targetStage: string,
+    overrideState?: Record<string, unknown>,
+    humanFeedback?: HumanFeedback,
+  ) => {
     if (!currentSession) return;
     setErrorBanner(null);
     try {
       setTerminalOpen(true);
       await resumePipeline(currentSession.id, {
-        target_stage: "auto_next",
+        target_stage: targetStage,
+        problem_text: problemDraft,
         execution_mode: executionMode,
         llm_config: buildBackendLlmPayload(llmConfig),
+        override_state: overrideState,
+        human_feedback: humanFeedback,
       });
       setCurrentSession((prev) => (prev ? { ...prev, status: "running" } : prev));
       attachSse(currentSession.id);
@@ -290,6 +329,8 @@ export default function HomePage() {
     await cancelPipeline(currentSession.id);
   };
 
+  const isBusy = currentSession?.status === "running";
+
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-slate-50 text-slate-900">
       <Sidebar
@@ -299,7 +340,7 @@ export default function HomePage() {
         uploading={uploading}
         onCreateBlank={handleCreateBlank}
         onApplyPreset={handleApplyPreset}
-        onSelectSession={openSession}
+        onSelectSession={(sid) => openSession(sid, true)}
         onCloneSession={handleCloneSession}
         onDeleteSession={handleDeleteSession}
         onUploadFiles={handleUploadFiles}
@@ -315,7 +356,7 @@ export default function HomePage() {
           onSelectTab={setActiveTab}
           onChangeMode={setExecutionMode}
           onRunAll={handleRunAll}
-          onResumeNext={handleResumeNext}
+          onResumeNext={() => triggerResume("auto_next")}
           onCancel={handleCancel}
           onOpenByok={() => setByokOpen(true)}
           onToggleTerminal={() => setTerminalOpen((v) => !v)}
@@ -362,39 +403,102 @@ export default function HomePage() {
                 <textarea
                   value={problemDraft}
                   onChange={(e) => setProblemDraft(e.target.value)}
-                  rows={12}
+                  rows={14}
                   placeholder="在此粘贴数学建模题干，或在左侧上传 PDF / CSV / Excel 数据文件..."
                   className="w-full rounded-lg border border-slate-200 bg-slate-50/50 p-3.5 text-sm leading-relaxed text-slate-800 focus:border-indigo-500 focus:bg-white focus:outline-none"
                 />
               </div>
             </div>
+          ) : activeTab === "analyst" ? (
+            <AnalysisView
+              session={currentSession}
+              busy={isBusy}
+              onSaveOverride={async (analystOut: AnalystOutput, analystNote: string) => {
+                const updated = await updateSession(currentSession.id, {
+                  override_state: {
+                    analyst_result: { output: analystOut },
+                    human_feedback: { analyst_note: analystNote },
+                  },
+                });
+                setCurrentSession(updated);
+              }}
+              onRerunAnalyst={async (analystNote: string) => {
+                await triggerResume("init", undefined, { analyst_note: analystNote });
+              }}
+              onContinueToModeler={async (analystOut: AnalystOutput, modelerNote: string) => {
+                await triggerResume(
+                  "analyst_done",
+                  { analyst_result: { output: analystOut } },
+                  { modeler_note: modelerNote },
+                );
+              }}
+            />
+          ) : activeTab === "modeler" ? (
+            <ModelerView
+              session={currentSession}
+              busy={isBusy}
+              onSaveOverride={async (modelerOut: ModelerOutput, modelerNote: string) => {
+                const updated = await updateSession(currentSession.id, {
+                  override_state: {
+                    modeler_result: { output: modelerOut },
+                    human_feedback: { modeler_note: modelerNote },
+                  },
+                });
+                setCurrentSession(updated);
+              }}
+              onRerunModeler={async (modelerNote: string) => {
+                await triggerResume("analyst_done", undefined, { modeler_note: modelerNote });
+              }}
+              onContinueToCoder={async (modelerOut: ModelerOutput, coderNote: string) => {
+                await triggerResume(
+                  "modeler_done",
+                  { modeler_result: { output: modelerOut } },
+                  { coder_note: coderNote, rerun_sub_questions: [] },
+                );
+              }}
+            />
+          ) : activeTab === "coder" ? (
+            <CoderView
+              session={currentSession}
+              busy={isBusy}
+              onRerunSubquestions={async (subIndices: number[], coderNote: string) => {
+                await triggerResume("modeler_done", undefined, {
+                  rerun_sub_questions: subIndices,
+                  coder_note: coderNote,
+                });
+              }}
+              onContinueToWriter={async (writerNote: string) => {
+                await triggerResume("coder_done", undefined, { writer_note: writerNote });
+              }}
+            />
           ) : (
-            <div className="mx-auto max-w-4xl rounded-xl border border-slate-200 bg-white p-6 text-sm text-slate-600">
-              阶段交互视图（{activeTab}）将在 Phase 4 完善；当前原始状态快照：
-              <pre className="mt-3 max-h-96 overflow-auto rounded-lg bg-slate-900 p-4 font-mono text-xs text-slate-100">
-                {JSON.stringify(currentSession.state, null, 2)}
-              </pre>
-            </div>
+            <WriterView
+              session={currentSession}
+              busy={isBusy}
+              onSaveManuscript={async (sections: Partial<WriterOutput>) => {
+                const res = await updateManuscript(currentSession.id, sections);
+                setCurrentSession(res.session);
+              }}
+              onRewritePaper={async (writerNote: string) => {
+                await triggerResume("coder_done", undefined, { writer_note: writerNote });
+              }}
+              onExportBundle={async () => {
+                return exportSessionBundle(currentSession.id);
+              }}
+            />
           )}
         </main>
 
-        {/* Simple Log Panel (expanded into rich terminal drawer in Phase 4) */}
-        {terminalOpen && currentSession && (
-          <div className="h-52 border-t border-slate-800 bg-slate-950 px-4 py-3 text-slate-100">
-            <div className="mb-1.5 flex items-center justify-between text-xs text-slate-400">
-              <span>实时执行终端 ({currentSession.logs?.length || 0} 行)</span>
-              <button
-                type="button"
-                onClick={() => setTerminalOpen(false)}
-                className="hover:text-white"
-              >
-                收起
-              </button>
-            </div>
-            <pre className="h-40 overflow-y-auto whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-slate-200">
-              {(currentSession.logs || []).join("\n") || "暂无执行日志..."}
-            </pre>
-          </div>
+        {currentSession && (
+          <TerminalDrawer
+            open={terminalOpen}
+            logs={currentSession.logs || []}
+            metrics={currentSession.metrics || currentSession.state?.metrics}
+            onClose={() => setTerminalOpen(false)}
+            onClearView={() =>
+              setCurrentSession((prev) => (prev ? { ...prev, logs: [] } : prev))
+            }
+          />
         )}
       </div>
 

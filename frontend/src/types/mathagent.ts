@@ -28,23 +28,22 @@ export interface AnalystOutput {
   background?: string;
   objectives?: string[];
   constraints?: string[];
-  key_variables?: KeyVariable[];
-  data_summary?: string;
-  retrieved_problems?: Array<{
-    problem_id?: string;
-    title?: string;
-    score?: number;
-    snippet?: string;
-  }>;
+  key_variables?: Array<string | KeyVariable>;
+  retrieved_cases?: string[];
+  case_insights?: string;
+  _llm_error?: string;
   _error?: string;
 }
 
 export interface RecommendedModel {
   name: string;
+  reason?: string;
+  suitable_for?: string;
   suitability?: string;
   rationale?: string;
-  pros?: string;
-  cons?: string;
+  pros?: string | string[];
+  cons?: string | string[];
+  reference_source?: string;
   applicable_subquestions?: string[];
 }
 
@@ -52,17 +51,8 @@ export interface ModelerOutput {
   recommended_models?: RecommendedModel[];
   assumptions?: string[];
   solution_framework?: string;
-  rag_citations?: Array<{
-    paper_id?: string;
-    title?: string;
-    chunk?: string;
-    score?: number;
-  }>;
-  web_citations?: Array<{
-    title?: string;
-    url?: string;
-    snippet?: string;
-  }>;
+  rag_sources?: string[];
+  _llm_error?: string;
   _error?: string;
 }
 
