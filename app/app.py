@@ -143,21 +143,9 @@ def _b64_to_pil_html(b64_str: str) -> str:
 
 
 def _export_markdown(state: dict) -> str:
-    """把 writer_result 导出为 Markdown 字符串"""
-    out = state.get("writer_result", {}).get("output", {})
-    if not out:
-        return "# （Writer 结果为空）"
-    ts = datetime.now().strftime("%Y-%m-%d %H:%M")
-    parts = [
-        f"<!-- 导出时间：{ts} -->\n",
-        "## 摘要\n",
-        out.get("abstract", ""),
-        "\n\n## 假设与符号说明\n",
-        out.get("assumptions_section", ""),
-        "\n\n## 结果分析\n",
-        out.get("result_analysis", ""),
-    ]
-    return "\n".join(parts)
+    """把 writer_result 导出为完整 Markdown 字符串"""
+    from utils.exporter import build_markdown_document
+    return build_markdown_document(state)
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -244,7 +232,7 @@ def run_and_update(
         yield (
             _progress_html("init", False),
             gr.update(value="请输入赛题文本"),
-            *([gr.update()] * 17),
+            *([gr.update()] * 18),
             current_state,
         )
         return
@@ -252,7 +240,7 @@ def run_and_update(
     yield (
         _progress_html("init", False),
         gr.update(value="⏳ 正在运行 Pipeline，请稍候…"),
-        *([gr.update()] * 17),
+        *([gr.update()] * 18),
         current_state,
     )
 
@@ -321,7 +309,17 @@ def run_and_update(
 
         w_out    = _safe_get(cur_state, "writer_result", "output", default={})
         abstract = _safe_get(w_out, "abstract",            default="（空）")
-        assume   = _safe_get(w_out, "assumptions_section", default="（空）")
+        assume_base = _safe_get(w_out, "assumptions_section", default="（空）")
+        notations = _safe_get(w_out, "notations_table", default="")
+        assume   = f"{assume_base}\n\n### 符号说明\n{notations}" if notations else assume_base
+        restatement = _safe_get(w_out, "problem_restatement", default="")
+        formulation = _safe_get(w_out, "model_formulation", default="")
+        model_sec = "\n\n".join(
+            p for p in (
+                f"### 一、问题重述与分析\n{restatement}" if restatement else "",
+                f"### 三、模型建立与求解\n{formulation}" if formulation else "",
+            ) if p
+        ) or "（空）"
         result_a = _safe_get(w_out, "result_analysis",     default="（空）")
 
         log_text = _build_log(cur_state, live_logs=live_logs)
@@ -340,6 +338,7 @@ def run_and_update(
             plot_html,
             abstract,
             assume,
+            model_sec,
             result_a,
             md_path,
             log_text,
@@ -362,7 +361,7 @@ def run_and_update(
                 yield (
                     gr.update(),
                     gr.update(value=f"⏳ {payload}"),
-                    *([gr.update()] * 12),
+                    *([gr.update()] * 13),
                     "\n".join(live_logs[-80:]),
                     *([gr.update()] * 5),
                 )
@@ -373,7 +372,7 @@ def run_and_update(
                 yield (
                     _progress_html("init", True),
                     gr.update(value=f"❌ Pipeline 崩溃（未被降级捕获）:\n{payload}"),
-                    *([gr.update()] * 17),
+                    *([gr.update()] * 18),
                     state,
                 )
     except Exception:
@@ -381,7 +380,7 @@ def run_and_update(
         yield (
             _progress_html("init", True),
             gr.update(value=f"❌ Pipeline 崩溃（未被降级捕获）:\n{err}"),
-            *([gr.update()] * 17),
+            *([gr.update()] * 18),
             state,
         )
 
@@ -441,16 +440,21 @@ def _build_log(state: dict, live_logs: list[str] | None = None) -> str:
 
 
 def _write_export(state: dict) -> str | None:
-    content = _export_markdown(state)
-    export_dir = Path(config.TMP_DIR) / "exports"
+    """生成完整学术交付包 (.zip: Markdown + LaTeX + Word + 图表)"""
     try:
-        export_dir.mkdir(parents=True, exist_ok=True)
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        path = export_dir / f"mathagent_writer_{ts}.md"
-        path.write_text(content, encoding="utf-8")
-        return str(path)
+        from utils.exporter import export_deliverable_bundle
+        return export_deliverable_bundle(state)
     except Exception:
-        return None
+        content = _export_markdown(state)
+        export_dir = Path(config.TMP_DIR) / "exports"
+        try:
+            export_dir.mkdir(parents=True, exist_ok=True)
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            path = export_dir / f"mathagent_writer_{ts}.md"
+            path.write_text(content, encoding="utf-8")
+            return str(path)
+        except Exception:
+            return None
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -927,10 +931,11 @@ def build_app() -> gr.Blocks:
 
                     # ── Tab 4：论文写作 ──────────────────────────────────────────────
                     with gr.Tab("Manuscript"):
-                        txt_abstract         = gr.Textbox(label="Abstract / 摘要",       lines=6,  interactive=False)
-                        txt_assumptions      = gr.Textbox(label="Assumptions & Notations / 假设与符号说明", lines=8, interactive=False)
-                        txt_result_analysis  = gr.Textbox(label="Results & Discussion / 结果分析与讨论",   lines=10, interactive=False)
-                        file_export = gr.File(label="下载论文草稿 (.md)", interactive=False)
+                        txt_abstract          = gr.Textbox(label="Abstract / 摘要",       lines=6,  interactive=False)
+                        txt_assumptions       = gr.Textbox(label="Assumptions & Notations / 假设与符号说明", lines=8, interactive=False)
+                        txt_model_formulation = gr.Textbox(label="Problem Analysis & Model Formulation / 问题重述与模型建立求解", lines=10, interactive=False)
+                        txt_result_analysis   = gr.Textbox(label="Results & Discussion / 结果分析与讨论",   lines=10, interactive=False)
+                        file_export = gr.File(label="下载论文完整交付包 (.zip: MD / LaTeX / Word / 图表)", interactive=False)
                         btn_copy_paper = gr.Button("Copy Entire Manuscript to Clipboard", variant="secondary")
                         copy_status = gr.HTML("")
 
@@ -944,26 +949,27 @@ def build_app() -> gr.Blocks:
 
         # ── 输出列表 ────────────────────────────────────────────────────────
         _outputs = [
-            progress_html,       # 0
-            status_box,          # 1
-            df_sub_questions,    # 2
-            df_objectives,       # 3
-            df_constraints,      # 4
-            df_variables,        # 5
-            df_models,           # 6
-            code_display,        # 7
-            json_numerical,      # 8
-            plot_html,           # 9
-            txt_abstract,        # 10
-            txt_assumptions,     # 11
-            txt_result_analysis, # 12
-            file_export,         # 13
-            log_box,             # 14
-            override_objectives, # 15
-            override_constraints,# 16
-            override_models,     # 17
-            override_rerun,      # 18
-            app_state,           # 19
+            progress_html,         # 0
+            status_box,            # 1
+            df_sub_questions,      # 2
+            df_objectives,         # 3
+            df_constraints,        # 4
+            df_variables,          # 5
+            df_models,             # 6
+            code_display,          # 7
+            json_numerical,        # 8
+            plot_html,             # 9
+            txt_abstract,          # 10
+            txt_assumptions,       # 11
+            txt_model_formulation, # 12
+            txt_result_analysis,   # 13
+            file_export,           # 14
+            log_box,               # 15
+            override_objectives,   # 16
+            override_constraints,  # 17
+            override_models,       # 18
+            override_rerun,        # 19
+            app_state,             # 20
         ]
 
         # ── 事件绑定 ────────────────────────────────────────────────────────
@@ -1017,13 +1023,14 @@ def build_app() -> gr.Blocks:
 
         btn_copy_paper.click(
             fn=None,
-            inputs=[txt_abstract, txt_assumptions, txt_result_analysis],
+            inputs=[txt_abstract, txt_assumptions, txt_model_formulation, txt_result_analysis],
             outputs=[copy_status],
             js="""
-(abstract, assumptions, result_analysis) => {
+(abstract, assumptions, formulation, result_analysis) => {
     const full = [
         "## 摘要\\n" + abstract,
         "## 假设与符号说明\\n" + assumptions,
+        "## 问题重述与模型建立求解\\n" + formulation,
         "## 结果分析\\n" + result_analysis,
     ].join("\\n\\n");
     return navigator.clipboard.writeText(full).then(() => {

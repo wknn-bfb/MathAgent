@@ -246,20 +246,34 @@ def writer_node(state: GraphState) -> GraphState:
     """Phase 4 节点：论文写作，LCEL Chain + 多模态/降级双模式"""
     logger.info("▶ writer_node 开始")
 
-    from agents.writer import run_writer  # type: ignore
+    from agents.writer import run_writer, build_writer_context  # type: ignore
 
-    # run_writer 签名：run_writer(writer_context: dict)
-    # 先用 build_writer_context() 把三个 Agent 结果压缩成 Writer 所需格式
-    from agents.writer import build_writer_context  # type: ignore
+    feedback = state.get("human_feedback") or {}
+    writer_note = feedback.get("writer_note", "")
+    cb = _EVENT_CALLBACK.get()
+
+    ctx_kwargs: dict[str, Any] = {}
+    if writer_note:
+        ctx_kwargs["feedback_note"] = writer_note
+
     writer_context = build_writer_context(
         analyst_result=_ensure_dict(state.get("analyst_result")),
         modeler_result=_ensure_dict(state.get("modeler_result")),
         coder_result=_ensure_dict(state.get("coder_result")),
+        **ctx_kwargs,
     )
+
+    run_kwargs: dict[str, Any] = {}
+    if writer_note:
+        run_kwargs["feedback_note"] = writer_note
+    if cb is not None:
+        run_kwargs["on_event"] = cb
+
     result, err = _safe_run(
         "Writer",
         run_writer,
         writer_context,
+        **run_kwargs,
     )
 
     new_error_log = list(state.get("error_log") or [])

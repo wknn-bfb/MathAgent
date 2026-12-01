@@ -23,14 +23,29 @@ MODELER_MODEL   = os.getenv("MODELER_MODEL",  "deepseek-chat")
 CODER_MODEL     = os.getenv("CODER_MODEL",    "deepseek-chat")
 WRITER_MODEL    = os.getenv("WRITER_MODEL",   "deepseek-chat")
 
-# 支持视觉输入的模型列表，用于运行时判断是否走多模态路径
+# 支持视觉输入的模型列表（或前缀），用于运行时判断是否走多模态路径
 MULTIMODAL_MODELS = {
     "gpt-4o",
     "gpt-4o-mini",
+    "claude-sonnet-4-20250514",
 }
 
+_MULTIMODAL_PREFIXES = (
+    "gpt-4o",
+    "gpt-4.1",
+    "gpt-5",
+    "claude-3",
+    "claude-sonnet",
+    "claude-opus",
+    "claude-haiku",
+    "qwen-vl",
+    "glm-4v",
+)
+
+
 def writer_is_multimodal() -> bool:
-    return WRITER_MODEL in MULTIMODAL_MODELS
+    model = (WRITER_MODEL or "").lower()
+    return WRITER_MODEL in MULTIMODAL_MODELS or model.startswith(_MULTIMODAL_PREFIXES)
 
 
 # ── API 密钥 ──────────────────────────────────────────────────────

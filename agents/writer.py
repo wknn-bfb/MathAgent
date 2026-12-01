@@ -108,6 +108,49 @@ RESULT_HUMAN_VISION = """各小问数值结果：
 
 请结合以上信息和图表内容，生成结果分析章节："""
 
+# 问题重述与分析 Prompt
+PROBLEM_RESTATEMENT_SYSTEM = """你是一位全国大学生数学建模竞赛（CUMCM）论文写作专家。
+请根据赛题背景、求解目标和约束条件，撰写规范的"一、问题重述与分析"章节（300～500字），包括背景梳理、各小问求解任务分解及核心难点分析。"""
+
+PROBLEM_RESTATEMENT_HUMAN = """题目背景：{background}
+求解目标：
+{objectives}
+约束条件：
+{constraints}
+{feedback_block}
+请输出问题重述与分析章节："""
+
+# 符号说明表 Prompt
+NOTATIONS_SYSTEM = """你是一位数学建模论文写作专家。
+请根据关键变量和建模方法，输出一份规范的 Markdown 符号说明表。
+要求：
+1. 严格使用三列表格格式：| 符号 | 含义 | 说明/单位 |
+2. 符号优先使用标准数学字母（如 x_i, t, C, \\eta 等）
+3. 条目数控制在 5～15 个之间，仅输出 Markdown 表格，不要多余解释"""
+
+NOTATIONS_HUMAN = """关键变量：{key_variables}
+推荐模型：{model_names}
+求解目标：{objectives}
+
+请输出符号说明 Markdown 表格："""
+
+# 模型建立与求解 Prompt
+MODEL_FORMULATION_SYSTEM = """你是一位全国大学生数学建模竞赛（CUMCM）论文写作专家。
+请根据建模方案与实际计算结果，撰写论文的"三、模型建立与求解"核心章节（500～900字）。
+要求：
+1. 按小问逐一阐述所采用的数学模型、目标函数与约束条件（使用标准 LaTeX 公式 `$...$` 或 `$$...$$`）
+2. 结合实际算法实现与校验结果，说明求解流程与数值结论
+3. 语言严谨学术，逻辑连贯"""
+
+MODEL_FORMULATION_HUMAN = """题目背景：{background}
+整体求解思路：{solution_framework}
+推荐模型列表：
+{models_text}
+各小问实现与数值结果：
+{numerical_results_text}
+{feedback_block}
+请输出模型建立与求解章节："""
+
 
 # ── LLM 初始化 ────────────────────────────────────────────────────────────────
 
@@ -169,23 +212,27 @@ def _format_numerical_results(numerical_results: dict) -> str:
     return "\n".join(lines)
 
 
-def _build_image_message(image_b64: str, text_content: str) -> list:
+def _build_image_message(images_b64: str | list[str], text_content: str) -> list:
     """
-    构建包含图片的多模态消息内容。
+    构建包含单张或多张图片的多模态消息内容（最多 6 张图）。
     text_content 是文字部分的 Prompt。
     """
-    return [
+    if isinstance(images_b64, str):
+        imgs = [images_b64] if images_b64 else []
+    else:
+        imgs = [b for b in (images_b64 or []) if b][:6]
+
+    content = [
         {
             "type": "image_url",
             "image_url": {
-                "url": f"data:image/png;base64,{image_b64}",
+                "url": f"data:image/png;base64,{b64}",
             },
-        },
-        {
-            "type": "text",
-            "text": text_content,
-        },
+        }
+        for b64 in imgs
     ]
+    content.append({"type": "text", "text": text_content})
+    return content
 
 
 # ── 三个片段生成函数 ──────────────────────────────────────────────────────────
@@ -195,13 +242,22 @@ def _generate_abstract(
     llm,
     is_multimodal: bool,
     verbose: bool,
+    on_event=None,
 ) -> str:
     """生成摘要（300-500字），必须引用 abstract_anchors"""
-    _log = lambda msg: print(f"[Writer]   {msg}") if verbose else None
+    def _log(msg: str):
+        line = f"[Writer]   {msg}"
+        if verbose:
+            print(line)
+        if on_event:
+            on_event(line)
+
     _log("生成摘要...")
 
-    anchors    = writer_context.get("abstract_anchors", {})
-    image_b64  = writer_context.get("image_base64", "")
+    anchors = writer_context.get("abstract_anchors", {})
+    plots = writer_context.get("plots") or (
+        [writer_context["image_base64"]] if writer_context.get("image_base64") else []
+    )
 
     # 格式化 abstract_anchors
     model_names     = "、".join(anchors.get("model_names", []))
@@ -217,8 +273,8 @@ def _generate_abstract(
     )
 
     try:
-        if is_multimodal and image_b64:
-            _log("  使用多模态模式（图片 + 文字）")
+        if is_multimodal and plots:
+            _log(f"  使用多模态模式（{len(plots)} 张图表 + 文字）")
             text_part = ABSTRACT_HUMAN_VISION.format(
                 background        = writer_context.get("background", ""),
                 objectives        = "\n".join(
@@ -230,7 +286,7 @@ def _generate_abstract(
                 ),
                 numerical_analysis = writer_context.get("numerical_analysis", ""),
             )
-            human_content = _build_image_message(image_b64, text_part)
+            human_content = _build_image_message(plots, text_part)
             from langchain_core.messages import HumanMessage, SystemMessage
             messages = [
                 SystemMessage(content=system_filled),
@@ -244,6 +300,11 @@ def _generate_abstract(
 
             from langchain_core.messages import HumanMessage, SystemMessage
 
+            plot_desc_text = "\n".join(
+                f"- 图{i+1}: {d}" for i, d in enumerate(writer_context.get("plot_descriptions") or [])
+                if d
+            ) or writer_context.get("plot_description", "")
+
             human_text = ABSTRACT_HUMAN_TEXT.format(
                 background=writer_context.get("background", ""),
                 objectives="\n".join(
@@ -254,7 +315,7 @@ def _generate_abstract(
                     f"- {a}" for a in writer_context.get("assumptions", [])[:5]
                 ),
                 numerical_analysis=writer_context.get("numerical_analysis", ""),
-                plot_description=writer_context.get("plot_description", ""),
+                plot_description=plot_desc_text,
             )
 
             messages = [
@@ -305,26 +366,38 @@ def _generate_result_analysis(
     llm,
     is_multimodal: bool,
     verbose: bool,
+    on_event=None,
 ) -> str:
     """生成结果分析（500-800字）"""
-    _log = lambda msg: print(f"[Writer]   {msg}") if verbose else None
+    def _log(msg: str):
+        line = f"[Writer]   {msg}"
+        if verbose:
+            print(line)
+        if on_event:
+            on_event(line)
+
     _log("生成结果分析...")
 
-    image_b64           = writer_context.get("image_base64", "")
+    plots               = writer_context.get("plots") or (
+        [writer_context["image_base64"]] if writer_context.get("image_base64") else []
+    )
     numerical_results   = writer_context.get("num_results", {})
     numerical_analysis  = writer_context.get("numerical_analysis", "")
-    plot_description    = writer_context.get("plot_description", "")
+    plot_description    = "\n".join(
+        f"- 图{i+1}: {d}" for i, d in enumerate(writer_context.get("plot_descriptions") or [])
+        if d
+    ) or writer_context.get("plot_description", "")
 
     numerical_results_text = _format_numerical_results(numerical_results)
 
     try:
-        if is_multimodal and image_b64:
-            _log("  使用多模态模式")
+        if is_multimodal and plots:
+            _log(f"  使用多模态模式（{len(plots)} 张图）")
             text_part = RESULT_HUMAN_VISION.format(
                 numerical_results_text = numerical_results_text,
                 numerical_analysis     = numerical_analysis,
             )
-            human_content = _build_image_message(image_b64, text_part)
+            human_content = _build_image_message(plots, text_part)
             from langchain_core.messages import HumanMessage, SystemMessage
             messages = [
                 SystemMessage(content=RESULT_SYSTEM),
@@ -351,15 +424,101 @@ def _generate_result_analysis(
         return f"（结果分析生成失败：{e}）"
 
 
+def _generate_problem_restatement(
+    writer_context: dict,
+    llm,
+    feedback_note: str = "",
+) -> str:
+    """生成问题重述与分析章节"""
+    prompt = ChatPromptTemplate.from_messages([
+        ("system", PROBLEM_RESTATEMENT_SYSTEM),
+        ("human",  PROBLEM_RESTATEMENT_HUMAN),
+    ])
+    chain = prompt | llm | StrOutputParser()
+    objectives = "\n".join(f"{i+1}. {o}" for i, o in enumerate(writer_context.get("objectives", [])))
+    constraints = "\n".join(f"- {c}" for c in writer_context.get("constraints", []))
+    fb = f"\n【人工指导】\n{feedback_note}\n" if feedback_note else ""
+    try:
+        return chain.invoke({
+            "background":     writer_context.get("background", ""),
+            "objectives":     objectives or "（未提供求解目标）",
+            "constraints":    constraints or "（无显式约束）",
+            "feedback_block": fb,
+        }).strip()
+    except Exception:
+        return f"### 背景\n{writer_context.get('background', '')}\n\n### 求解任务\n{objectives}"
+
+
+def _generate_notations_table(writer_context: dict, llm) -> str:
+    """生成符号说明 Markdown 表格"""
+    key_vars = writer_context.get("key_variables", [])
+    models = writer_context.get("models", [])
+    objectives = writer_context.get("objectives", [])
+    prompt = ChatPromptTemplate.from_messages([
+        ("system", NOTATIONS_SYSTEM),
+        ("human",  NOTATIONS_HUMAN),
+    ])
+    chain = prompt | llm | StrOutputParser()
+    try:
+        return chain.invoke({
+            "key_variables": "、".join(key_vars) or "决策变量、目标函数值",
+            "model_names":   "、".join(m.get("name", "") for m in models) or "数学规划模型",
+            "objectives":    "；".join(objectives[:5]),
+        }).strip()
+    except Exception:
+        rows = ["| 符号 | 含义 | 说明/单位 |", "| --- | --- | --- |"]
+        for i, v in enumerate(key_vars[:10], 1):
+            rows.append(f"| $x_{i}$ | {v} | 问题核心变量 |")
+        return "\n".join(rows)
+
+
+def _generate_model_formulation(
+    writer_context: dict,
+    llm,
+    feedback_note: str = "",
+) -> str:
+    """生成模型建立与求解章节"""
+    models = writer_context.get("models", [])
+    models_text = "\n".join(
+        f"- {m.get('name', '')}（适用：{m.get('applicable_to', '')}）：{m.get('reason', '')}"
+        for m in models
+    ) or "（见建模方案）"
+    num_text = _format_numerical_results(writer_context.get("num_results", {}))
+    fb = f"\n【人工指导】\n{feedback_note}\n" if feedback_note else ""
+
+    prompt = ChatPromptTemplate.from_messages([
+        ("system", MODEL_FORMULATION_SYSTEM),
+        ("human",  MODEL_FORMULATION_HUMAN),
+    ])
+    chain = prompt | llm | StrOutputParser()
+    try:
+        return chain.invoke({
+            "background":             writer_context.get("background", ""),
+            "solution_framework":     writer_context.get("solution_framework", ""),
+            "models_text":            models_text,
+            "numerical_results_text": num_text,
+            "feedback_block":         fb,
+        }).strip()
+    except Exception:
+        return f"整体思路：{writer_context.get('solution_framework', '')}\n\n{models_text}"
+
+
 # ── 主入口 ────────────────────────────────────────────────────────────────────
 
-def run_writer(writer_context: dict, verbose: bool = True) -> dict:
+def run_writer(
+    writer_context: dict,
+    verbose: bool = True,
+    feedback_note: str = "",
+    on_event=None,
+) -> dict:
     """
     运行 Writer Agent。
 
     参数：
         writer_context: Orchestrator 的 build_writer_context() 输出
         verbose:        是否打印中间步骤日志
+        feedback_note:  人工写作补充指导（可选）
+        on_event:       实时日志回调 Callable[[str], None]（可选）
 
     返回：
         {
@@ -367,7 +526,10 @@ def run_writer(writer_context: dict, verbose: bool = True) -> dict:
             "stage": "paper_generation",
             "output": {
                 "abstract":            str,  # 摘要（300-500字）
+                "problem_restatement": str,  # 问题重述与分析
                 "assumptions_section": str,  # 建模假设章节
+                "notations_table":     str,  # 符号说明 Markdown 表
+                "model_formulation":   str,  # 模型建立与求解章节
                 "result_analysis":     str,  # 结果分析（500-800字）
                 "mode":                str,  # "multimodal" 或 "text"
             },
@@ -376,13 +538,16 @@ def run_writer(writer_context: dict, verbose: bool = True) -> dict:
         }
     """
     start = time.time()
-    _log  = lambda msg: print(f"[Writer] {msg}") if verbose else None
+    def _log(msg: str):
+        line = f"[Writer] {msg}"
+        if verbose:
+            print(line)
+        if on_event:
+            on_event(line)
 
     # ── 判断模式 ──────────────────────────────────────────────────
-    is_multimodal = (
-        config.writer_is_multimodal()
-        and bool(writer_context.get("image_base64"))
-    )
+    has_images = bool(writer_context.get("plots") or writer_context.get("image_base64"))
+    is_multimodal = config.writer_is_multimodal() and has_images
     mode = "multimodal" if is_multimodal else "text"
     _log(f"模式：{mode}（WRITER_MODEL={config.WRITER_MODEL}）")
 
@@ -396,7 +561,10 @@ def run_writer(writer_context: dict, verbose: bool = True) -> dict:
             "stage": "paper_generation",
             "output": {
                 "abstract":            f"（Writer LLM 初始化失败：{e}）",
+                "problem_restatement": "",
                 "assumptions_section": "",
+                "notations_table":     "",
+                "model_formulation":   "",
                 "result_analysis":     "",
                 "mode":                mode,
                 "_error":              str(e),
@@ -405,24 +573,41 @@ def run_writer(writer_context: dict, verbose: bool = True) -> dict:
             "elapsed_ms":  int((time.time() - start) * 1000),
         }
 
-    # ── 依次生成三个片段 ──────────────────────────────────────────
-    abstract            = _generate_abstract(writer_context, llm, is_multimodal, verbose)
+    eff_note = feedback_note or writer_context.get("feedback_note", "")
+
+    # ── 依次生成完整论文核心章节 ──────────────────────────────────
+    abstract            = _generate_abstract(writer_context, llm, is_multimodal, verbose, on_event=on_event)
+    _log("生成问题重述与分析...")
+    problem_restatement = _generate_problem_restatement(writer_context, llm, feedback_note=eff_note)
     assumptions_section = _generate_assumptions(writer_context, llm, verbose)
-    result_analysis     = _generate_result_analysis(writer_context, llm, is_multimodal, verbose)
+    _log("生成符号说明表...")
+    notations_table     = _generate_notations_table(writer_context, llm)
+    _log("生成模型建立与求解...")
+    model_formulation   = _generate_model_formulation(writer_context, llm, feedback_note=eff_note)
+    result_analysis     = _generate_result_analysis(writer_context, llm, is_multimodal, verbose, on_event=on_event)
 
     elapsed_ms = int((time.time() - start) * 1000)
     _log(f"完成，耗时 {elapsed_ms}ms")
 
+    all_text_len = sum(
+        len(s) for s in (
+            abstract, problem_restatement, assumptions_section,
+            notations_table, model_formulation, result_analysis,
+        )
+    )
     return {
         "agent": "Writer",
         "stage": "paper_generation",
         "output": {
             "abstract":            abstract,
+            "problem_restatement": problem_restatement,
             "assumptions_section": assumptions_section,
+            "notations_table":     notations_table,
+            "model_formulation":   model_formulation,
             "result_analysis":     result_analysis,
             "mode":                mode,
         },
-        "tokens_used": (len(abstract) + len(assumptions_section) + len(result_analysis)) // 3,
+        "tokens_used": all_text_len // 3,
         "elapsed_ms":  elapsed_ms,
     }
 
@@ -433,43 +618,72 @@ def build_writer_context(
     analyst_result: dict,
     modeler_result: dict,
     coder_result:   dict,
+    feedback_note:  str = "",
 ) -> dict:
     """
     从三个 Agent 的输出中提取关键字段，构建压缩后的 Writer 上下文。
     同时生成 abstract_anchors，强制 Writer 在摘要中引用关键数值。
-
-    放在 writer.py 而非 orchestrator.py，原因：
-    上下文结构与 Writer 的 Prompt 设计强相关，放在一起便于维护。
     """
     analyst_out = analyst_result.get("output", {})
     modeler_out = modeler_result.get("output", {})
     coder_out   = coder_result.get("output",   {})
 
     # ── 提取各 Agent 关键字段 ─────────────────────────────────────
-    background   = analyst_out.get("background", "")
-    objectives   = analyst_out.get("objectives", [])
-    constraints  = analyst_out.get("constraints", [])
+    background    = analyst_out.get("background", "")
+    objectives    = analyst_out.get("objectives", [])
+    constraints   = analyst_out.get("constraints", [])
+    key_variables = analyst_out.get("key_variables", [])
 
-    models       = modeler_out.get("recommended_models", [])
-    assumptions  = modeler_out.get("assumptions", [])
+    models             = modeler_out.get("recommended_models", [])
+    assumptions        = modeler_out.get("assumptions", [])
+    solution_framework = modeler_out.get("solution_framework", "")
 
     num_results  = coder_out.get("numerical_results", {})
+    sub_results  = coder_out.get("sub_results", [])
     num_analysis = coder_out.get("numerical_analysis", "")
     plot_desc    = coder_out.get("plot_description", "")
     image_b64    = coder_out.get("image_base64", "")
+    plots        = list(coder_out.get("plots") or ([image_b64] if image_b64 else []))
+    plot_descs   = [
+        s.get("plot_description", "")
+        for s in sub_results
+        if isinstance(s, dict) and s.get("plot_description")
+    ] or ([plot_desc] if plot_desc else [])
     needs_review = coder_out.get("needs_review", False)
 
     # ── 构建 abstract_anchors（摘要锚点）─────────────────────────
-    # 从 numerical_results 中提取核心数值
     key_numbers = {}
+    # 优先从完整 sub_results 提取，避免 300 字符截断丢失末尾数值
+    for s in sub_results:
+        if not isinstance(s, dict):
+            continue
+        res_dict = s.get("numerical_results", {})
+        if isinstance(res_dict, dict):
+            kv = res_dict.get("key_values")
+            if isinstance(kv, dict):
+                key_numbers.update(kv)
+            else:
+                for k, v in res_dict.items():
+                    if k != "result_summary":
+                        key_numbers[k] = v
+        full_stdout = s.get("output", "")
+        for m in re.findall(r'([\u4e00-\u9fff\w]+)[：:=]\s*([-+]?[\d.]+\s*[\u4e00-\u9fff\w%]*)', full_stdout):
+            if len(key_numbers) < 10:
+                key_numbers.setdefault(m[0], m[1].strip())
+
     for q_key, q_val in num_results.items():
         result_dict = q_val.get("result", {})
         if isinstance(result_dict, dict):
-            key_numbers.update(result_dict)
+            kv = result_dict.get("key_values")
+            if isinstance(kv, dict):
+                key_numbers.update(kv)
+            else:
+                for k, v in result_dict.items():
+                    if k not in ("result_summary", "summary"):
+                        key_numbers.setdefault(k, v)
         stdout = q_val.get("stdout", "")
-        # 从 stdout 中提取数字（简单正则，提取带单位的数值）
         for m in re.findall(r'[\u4e00-\u9fff\w]+[：:]\s*([\d.]+\s*[\u4e00-\u9fff\w%]*)', stdout):
-            if len(key_numbers) < 8:   # 最多保留 8 个数值
+            if len(key_numbers) < 10:
                 key_numbers[f"指标{len(key_numbers)+1}"] = m
 
     abstract_anchors = {
@@ -480,18 +694,24 @@ def build_writer_context(
 
     return {
         # 来自 Analyst
-        "background":   background,
-        "objectives":   objectives,
-        "constraints":  constraints,
+        "background":    background,
+        "objectives":    objectives,
+        "constraints":   constraints,
+        "key_variables": key_variables,
         # 来自 Modeler
-        "models":       models,
-        "assumptions":  assumptions,
+        "models":             models,
+        "assumptions":        assumptions,
+        "solution_framework": solution_framework,
         # 来自 Coder
         "num_results":          num_results,
+        "sub_results":          sub_results,
         "numerical_analysis":   num_analysis,
         "plot_description":     plot_desc,
-        "image_base64":         image_b64,
+        "plot_descriptions":    plot_descs,
+        "image_base64":         image_b64 or (plots[0] if plots else ""),
+        "plots":                plots,
         "needs_review":         needs_review,
+        "feedback_note":        feedback_note,
         # 摘要锚点
         "abstract_anchors":     abstract_anchors,
     }
