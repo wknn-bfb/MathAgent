@@ -50,11 +50,11 @@ PAPERS_DIR         = os.getenv("PAPERS_DIR",          _root("data", "papers"))
 BM25_INDEX_PATH    = os.getenv("BM25_INDEX_PATH",     _root("rag", "bm25_index.pkl"))
 
 RAG_TOP_K      = int(os.getenv("RAG_TOP_K",      "5"))
-RAG_THRESHOLD  = float(os.getenv("RAG_THRESHOLD", "0.65"))
+RAG_THRESHOLD  = float(os.getenv("RAG_THRESHOLD", "0.45"))
 BM25_RRF_K     = int(os.getenv("BM25_RRF_K",     "60"))
 
-# sentence-transformers 模型，首次运行自动下载 (~500MB)
-EMBED_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+# 中文语义嵌入模型（可通过环境变量 EMBED_MODEL 覆盖）
+EMBED_MODEL = os.getenv("EMBED_MODEL", "BAAI/bge-small-zh-v1.5")
 
 
 # ── Coder Agent 参数 ──────────────────────────────────────────────

@@ -13,6 +13,7 @@ import argparse
 import os
 import pickle
 import re
+import shutil
 import sys
 from pathlib import Path
 
@@ -24,6 +25,7 @@ import fitz  # PyMuPDF
 import chromadb
 from chromadb.utils.embedding_functions import SentenceTransformerEmbeddingFunction
 from rank_bm25 import BM25Okapi
+from rag.tokenizer import tokenize
 
 
 # ── 常量 ────────────────────────────────────────────────────────────────────
@@ -264,18 +266,8 @@ def ingest_directory(
 def build_bm25_index(problems_chunks: list[dict], papers_chunks: list[dict]):
     """
     构建两个 BM25 索引（赛题 / 论文），序列化为 pkl 文件。
-    BM25 分词：简单按字符 + 空格切分，适合中文术语匹配。
+    BM25 分词：使用 rag.tokenizer.tokenize（jieba + 数学建模领域词典）。
     """
-    def tokenize(text: str) -> list[str]:
-        # 按空格切词；中文单字也参与匹配（保留 2 字以上子串效果更好）
-        tokens = text.split()
-        # 补充中文 2-gram，增强术语匹配
-        for i in range(len(text) - 1):
-            bigram = text[i:i+2]
-            if re.match(r"[\u4e00-\u9fff]{2}", bigram):
-                tokens.append(bigram)
-        return tokens
-
     def _build(chunks: list[dict], label: str) -> dict:
         corpus = [c["text"] for c in chunks]
         metas  = [c["metadata"] for c in chunks]
@@ -306,6 +298,10 @@ def main():
     print("=" * 60)
     print("MathAgent RAG 入库")
     print("=" * 60)
+
+    if args.reset and args.type == "all" and os.path.exists(config.CHROMA_PERSIST_DIR):
+        shutil.rmtree(config.CHROMA_PERSIST_DIR, ignore_errors=True)
+        print(f"  已重置持久化向量库目录：{config.CHROMA_PERSIST_DIR}")
 
     client   = get_chroma_client()
     embed_fn = get_embed_fn()

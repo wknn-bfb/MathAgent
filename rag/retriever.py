@@ -22,6 +22,7 @@ import config
 
 import chromadb
 from chromadb.utils.embedding_functions import SentenceTransformerEmbeddingFunction
+from rag.tokenizer import tokenize as _tokenize
 
 # Collection 名称常量（与 ingest.py 保持一致）
 COLLECTION_PROBLEMS = "cumcm_problems"
@@ -80,17 +81,6 @@ def _load_bm25() -> dict:
 
 def _bm25_key(collection_name: str) -> str:
     return "problems" if collection_name == COLLECTION_PROBLEMS else "papers"
-
-
-def _tokenize(text: str) -> list[str]:
-    """与 ingest.py 保持一致的分词逻辑"""
-    import re
-    tokens = text.split()
-    for i in range(len(text) - 1):
-        bigram = text[i:i+2]
-        if re.match(r"[\u4e00-\u9fff]{2}", bigram):
-            tokens.append(bigram)
-    return tokens
 
 
 # ── RRF 融合 ─────────────────────────────────────────────────────────────────
@@ -152,8 +142,11 @@ def _vector_search(query: str, collection_name: str, top_k: int = None) -> list[
         top_k = config.RAG_TOP_K
 
     collection = get_collection(collection_name)
+    query_text = query
+    if "bge" in config.EMBED_MODEL.lower() and "zh" in config.EMBED_MODEL.lower():
+        query_text = f"为这个句子生成表示以用于检索相关文章：{query}"
     results = collection.query(
-        query_texts=[query],
+        query_texts=[query_text],
         n_results=top_k,
         include=["documents", "metadatas", "distances"],
     )
