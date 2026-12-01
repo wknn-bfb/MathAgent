@@ -159,6 +159,54 @@ class TestCoderContractAndPartialRerun(unittest.TestCase):
         self.assertEqual(rerun_res["output"]["sub_results"][1]["output"], "ans_3=42")
         cleanup_session(full_res["session_id"])
 
+    def test_nested_list_stream_payload_and_nan_label_not_false_positive(self):
+        from langchain_core.messages import HumanMessage
+
+        analyst_res = {
+            "agent": "Analyst",
+            "stage": "problem_analysis",
+            "output": {"background": "测试", "constraints": [], "objectives": ["求解"]},
+        }
+        modeler_res = {
+            "agent": "Modeler",
+            "stage": "model_selection",
+            "output": {"recommended_models": [{"name": "LP", "reason": "线性"}], "assumptions": [], "solution_framework": "LP"},
+        }
+
+        class ValuesStreamAgent:
+            def stream(self, inputs, config=None, stream_mode="updates"):
+                # 模拟嵌套 LangGraph 下返回的 values 风格 chunk: {'messages': [...]}
+                h = HumanMessage(content="go", id="m1")
+                ai_tc = AIMessage(
+                    content="",
+                    id="m2",
+                    tool_calls=[{"id": "tc_1", "name": "python_executor", "args": {"code": "print('Z=2200')", "session_id": "s"}}],
+                )
+                t_msg = ToolMessage(
+                    content='{"stdout": "[校验] 无 NaN/inf: True\\nZ=2200", "stderr": "", "success": true}',
+                    name="python_executor",
+                    tool_call_id="tc_1",
+                    id="m3",
+                )
+                ai_end = AIMessage(content='{"result_summary": "Z=2200", "key_values": {"Z": 2200}}', id="m4")
+                yield {"messages": [h]}
+                yield {"messages": [h, ai_tc]}
+                yield {"messages": [h, ai_tc, t_msg]}
+                yield {"messages": [h, ai_tc, t_msg, ai_end]}
+
+        events = []
+        with patch.object(coder_mod, "_get_llm", return_value=object()), \
+             patch.object(coder_mod, "create_react_agent", return_value=ValuesStreamAgent()), \
+             patch.object(coder_mod, "_generate_numerical_analysis", return_value="正常"):
+            res = coder_mod.run_coder(
+                analyst_res, modeler_res, verbose=False, on_event=events.append
+            )
+
+        self.assertFalse(res["output"]["needs_review"])
+        self.assertTrue(res["output"]["sub_results"][0]["verified"])
+        self.assertTrue(any("调用工具: python_executor" in e for e in events))
+        cleanup_session(res["session_id"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

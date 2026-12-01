@@ -238,8 +238,18 @@ def _verify_step_programmatic(step_result: dict, has_data: bool = False) -> tupl
         return False, "未产生控制台输出或结构化数值结果"
 
     combined = f"{stdout}\n{json.dumps(num_res, ensure_ascii=False)}"
-    if re.search(r"\b(nan|inf|-inf|traceback)\b", combined, re.IGNORECASE):
-        return False, "输出包含 NaN / Inf 或异常堆栈，需检查数值稳定性"
+    if "traceback (most recent call last)" in combined.lower():
+        return False, "输出包含异常堆栈 Traceback，需检查代码稳定性"
+
+    # 排除自检说明标签（如 "无 NaN/inf: True"、"no nan"），仅检测真实数值 NaN / Inf
+    cleaned_check = re.sub(
+        r"(?:无|没有|不含|no)\s*nan(?:/inf)?|nan/inf",
+        "",
+        combined,
+        flags=re.IGNORECASE,
+    )
+    if re.search(r"(?:^|[:=,\[\(\s])-?(?:nan|inf)(?:[,\]\)\s]|$)", cleaned_check, re.IGNORECASE | re.MULTILINE):
+        return False, "输出包含 NaN / Inf，需检查数值稳定性"
 
     if not re.search(r"\d", combined):
         return False, "输出中未包含任何具体数值"
@@ -442,7 +452,22 @@ def _run_react_step(
 
     try:
         if hasattr(agent, "stream") and on_event is not None:
-            messages = [HumanMessage(content=full_prompt)]
+            messages = []
+            seen_msg_keys: set[str] = set()
+
+            def _record_messages(msgs: list):
+                for m in msgs:
+                    msg_id = getattr(m, "id", None)
+                    key = str(msg_id) if msg_id else f"{type(m).__name__}:{id(m)}"
+                    if key in seen_msg_keys:
+                        continue
+                    seen_msg_keys.add(key)
+                    messages.append(m)
+                    for tc in (getattr(m, "tool_calls", None) or []):
+                        _log(f"  {step_label} 调用工具: {tc.get('name')}")
+                    if getattr(m, "name", None):
+                        _log(f"  {step_label} 工具返回: {m.name}")
+
             for chunk in agent.stream(
                 {"messages": [HumanMessage(content=full_prompt)]},
                 config=run_cfg,
@@ -450,14 +475,12 @@ def _run_react_step(
             ):
                 if not isinstance(chunk, dict):
                     continue
-                for node_name, payload in chunk.items():
-                    new_msgs = (payload or {}).get("messages", [])
-                    messages.extend(new_msgs)
-                    for m in new_msgs:
-                        for tc in (getattr(m, "tool_calls", None) or []):
-                            _log(f"  {step_label} 调用工具: {tc.get('name')}")
-                        if getattr(m, "name", None):
-                            _log(f"  {step_label} 工具返回: {m.name}")
+                for _node_name, payload in chunk.items():
+                    if isinstance(payload, dict):
+                        _record_messages(payload.get("messages") or [])
+                    elif isinstance(payload, list):
+                        # 嵌套 LangGraph 上下文下 stream_mode 可能退化为 values（直接返回消息列表）
+                        _record_messages(payload)
         else:
             result = agent.invoke(
                 {"messages": [HumanMessage(content=full_prompt)]},

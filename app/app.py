@@ -1046,6 +1046,8 @@ def build_app() -> gr.Blocks:
 
 
 if __name__ == "__main__":
+    export_root = Path(config.TMP_DIR)
+    (export_root / "exports").mkdir(parents=True, exist_ok=True)
     app = build_app()
     app.launch(
         server_name="127.0.0.1",
@@ -1053,4 +1055,5 @@ if __name__ == "__main__":
         share=False,
         show_error=True,
         css=CSS,
+        allowed_paths=[str(export_root), str(export_root / "exports")],
     )
