@@ -1,40 +1,51 @@
 <div align="center">
 
-# 📐 MathAgent Studio — Multi-Agent Mathematical Modeling Workbench
+# 📐 MathAgent Studio
 
-**Open-source AI Workbench Built for MCM/ICM & CUMCM Competitions**
+### Multi-Agent Mathematical Modeling Workbench for **MCM/ICM** &amp; **CUMCM**
 
-**Problem Decomposition → Hybrid RAG Modeling → Sandboxed Solving & Live Tuning → Dual-Pane KaTeX & LaTeX `booktabs` Export**
+> **Problem Decomposition → Hybrid RAG Modeling → Sandboxed Solving &amp; Live Code Tuning → Dual-Pane KaTeX &amp; LaTeX `booktabs` Export**
 
-[English](README_EN.md) · [简体中文](README.md) · [🌐 Live Zero-Config Demo](https://wknn-bfb.github.io/MathAgent/)
+<p>
+  <a href="https://wknn-bfb.github.io/MathAgent/"><strong>🌐 Live Zero-Config Demo</strong></a>
+  ·
+  <a href="README.md"><strong>📖 简体中文 README</strong></a>
+  ·
+  <a href="#-quick-start"><strong>🐳 Docker One-Click</strong></a>
+  ·
+  <a href="#-2026-byok-model-guide"><strong>🤖 Model Recommendations</strong></a>
+</p>
 
-[![Python](https://img.shields.io/badge/Python-3.10+-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.135-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
-[![Next.js](https://img.shields.io/badge/Next.js-15-000000?logo=nextdotjs&logoColor=white)](https://nextjs.org/)
-[![LangGraph](https://img.shields.io/badge/LangGraph-0.3.21-FF6B00)](https://github.com/langchain-ai/langgraph)
-[![Docker](https://img.shields.io/badge/Docker-Compose_Ready-2496ED?logo=docker&logoColor=white)](#option-1-full-interactive-stack-with-docker-recommended-for-teams)
-[![License: MIT](https://img.shields.io/badge/License-MIT-22C55E.svg)](LICENSE)
+[![Python](https://img.shields.io/badge/Python-3.10+-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-0.135-009688?style=flat-square&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
+[![Next.js](https://img.shields.io/badge/Next.js-15-111827?style=flat-square&logo=nextdotjs&logoColor=white)](https://nextjs.org/)
+[![LangGraph](https://img.shields.io/badge/LangGraph-0.3.21-FF6B00?style=flat-square)](https://github.com/langchain-ai/langgraph)
+[![Docker](https://img.shields.io/badge/Docker-Compose_Ready-2496ED?style=flat-square&logo=docker&logoColor=white)](#option-1-full-interactive-stack-via-docker-recommended)
+[![License: MIT](https://img.shields.io/badge/License-MIT-22C55E?style=flat-square)](LICENSE)
 
 </div>
 
 ---
 
-## ✨ Key Highlights
+## ✨ Why MathAgent Studio?
 
-- **🏆 Built for Real MCM/ICM & CUMCM Contests** — Switch cleanly between **MCM/ICM English (`article` + `booktabs`)** and **CUMCM Chinese (`ctexart`)** paper templates, exporting a ready-to-compile `.zip` containing `paper.md`, `paper.tex`, `paper.docx`, and `figures/*.png`.
-- **🛡️ Trustworthy Sandboxed Solver + Live Code Re-Run** — Edit generated Python/SciPy/Matplotlib code directly in the browser and re-run it inside the isolated MCP sandbox in seconds **without re-calling the LLM**, complete with parsed `[Constraint]` verification checks.
-- **🔍 Hybrid RAG + Real-Time Web Augmentation** — Combines dense embeddings (`BAAI/bge-small-zh-v1.5` with offline cache resolution), domain-tuned BM25 + RRF fusion over 45 bundled past CUMCM problems (`data/problems/`), and optional Tavily web search.
-- **🔑 BYOK Privacy-First Design** — Configure `Provider`, `Base URL`, `API Key`, and `Model` per agent (`OpenAI`, `Anthropic`, `DeepSeek`, `Qwen`, `GLM`, `Ollama`, or custom gateways). Keys stay in your browser `localStorage` and are never written in plaintext to SQLite.
-- **🎛️ Step-by-Step Control & Instant Cancellation** — Pause between every stage to edit objectives, constraints, variable definitions, or model priority cards; safely abort stalled runs at any time.
-- **👀 Zero-Config Static Showcase Mode** — Includes pre-computed CUMCM & MCM/ICM end-to-end demo sessions with real Matplotlib charts and KaTeX manuscripts so anyone can explore the UI on **GitHub Pages / Vercel** without API keys or a backend server.
+During a 72-hour CUMCM or 96-hour MCM/ICM sprint, generic LLM wrappers fail in predictable ways: missed constraints, fabricated numbers, broken scripts, and last-hour LaTeX formatting headaches. **MathAgent Studio** is engineered as a **human-in-the-loop modeling cockpit**:
+
+| Contest Challenge | How MathAgent Studio Solves It |
+| :--- | :--- |
+| **Dual Contest Formats** | Toggle seamlessly between **MCM/ICM English (`article` + `booktabs`)** and **CUMCM Chinese (`ctexart`)**, exporting `paper.md`, `paper.tex`, `paper.docx`, and `figures/*.png` in one `.zip`. |
+| **Trustworthy Sandboxed Code** | Isolated MCP Python sandbox with **in-browser code editing &amp; instant no-LLM re-execution**, plus parsed `[Constraint]` verification badges to catch constraint violations automatically. |
+| **BYOK Privacy &amp; Mix-and-Match** | Configure `Provider`, `Base URL`, `API Key`, and `Model` per agent (`DeepSeek`, `OpenAI`, `Claude`, `Qwen`, `GLM`, `Ollama`, or custom gateways). Keys live only in browser `localStorage`. |
+| **Step-by-Step Control** | Pause at any stage to edit objectives, constraints, variable lists, or model cards, rerun individual sub-questions, or abort stalled jobs cleanly. |
+| **Zero-Config Static Showcase** | Ships with pre-computed CUMCM &amp; MCM/ICM end-to-end demo snapshots (with real Matplotlib plots &amp; KaTeX formulas) for safe static preview on **GitHub Pages / Vercel**. |
 
 ---
 
 ## 🚀 Quick Start
 
-### Option 1: Full Interactive Stack with Docker (Recommended for Teams)
+### Option 1: Full Interactive Stack via Docker (Recommended)
 
-Runs FastAPI (`:8000`) + Next.js (`:3000`) + pre-built ChromaDB/BM25 indexes in one command with all keys and contest files kept strictly local:
+Launch FastAPI (`:8000`) + Next.js (`:3000`) + pre-built ChromaDB/BM25 indexes locally with all API keys and contest files kept strictly on your machine:
 
 ```bash
 git clone https://github.com/wknn-bfb/MathAgent.git
@@ -42,32 +53,69 @@ cd MathAgent
 docker compose up --build
 ```
 
-Open **`http://127.0.0.1:3000`**, click **「配置 API Key」** (BYOK Settings) in the top-right corner, and test your endpoint.
+Open **`http://127.0.0.1:3000`** and configure your API key via the top-right BYOK drawer.
 
-### Option 2: Zero-Cost Static Showcase Demo (GitHub Pages / Vercel)
+### Option 2: Live Static Demo (No API Key Required)
 
-To publish a safe, read-only interactive preview (no public Python sandbox exposure, zero server costs):
-- **GitHub Pages**: Enable **GitHub Actions** under Repository Settings → Pages; [`.github/workflows/pages-demo.yml`](.github/workflows/pages-demo.yml) builds with `NEXT_PUBLIC_STATIC_DEMO=true`.
+Explore full solved **MCM Cold-Chain Location** &amp; **CUMCM 2023A Heliostat** sessions right in your browser:
+
+👉 **[https://wknn-bfb.github.io/MathAgent/](https://wknn-bfb.github.io/MathAgent/)**
+
+<details>
+<summary>🛠️ Host your own static Demo or run from source</summary>
+
+- **GitHub Pages**: Enable `GitHub Actions` under `Settings → Pages → Source`; [`.github/workflows/pages-demo.yml`](.github/workflows/pages-demo.yml) builds with `NEXT_PUBLIC_STATIC_DEMO=true`.
 - **Vercel**: Set Root Directory to `frontend`, Env `NEXT_PUBLIC_STATIC_DEMO=true`, and Output Directory to `out`.
+- **Local Developer Mode** (Python 3.10+ &amp; Node.js 18+):
+  ```bash
+  pip install -r requirements.txt
+  cd frontend && npm install && cd ..
+  python start.py
+  ```
 
-### Option 3: Local Developer Setup
+</details>
 
-```bash
-pip install -r requirements.txt
-cd frontend && npm install && cd ..
-python start.py
+---
+
+## 🤖 2026 BYOK Model Guide
+
+Mix and match different models per agent inside the BYOK drawer (multimodal Writer models automatically inspect generated Matplotlib figures directly):
+
+| Profile | `Analyst` &amp; `Modeler` | `Coder` | `Writer` (Vision-Enabled) |
+| :--- | :--- | :--- | :--- |
+| **💰 Best Value** | `deepseek-flash` | `deepseek-v4-pro` | `deepseek-flash` / `qwen3.8-omni-flash` |
+| **🏆 Flagship Contest** | `gpt-6.2-sol` / `deepseek-v4-pro` | `claude-sonnet-5-5` / `gpt-6.2-astra` | `claude-opus-5-5` / `gpt-6.1-terra` |
+| **🏠 Local / Offline** | Ollama `qwen3.8:27b` | Ollama `qwen3.8:27b` | Ollama `qwen3.8:27b` (text mode) |
+
+| Provider | Base URL | Current Model IDs |
+| :--- | :--- | :--- |
+| **DeepSeek** | `https://api.deepseek.com/v1` | `deepseek-flash`, `deepseek-v4-pro` |
+| **OpenAI** | `https://api.openai.com/v1` | `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.1-terra`, `gpt-6-luna` |
+| **Anthropic** | `https://api.anthropic.com` | `claude-sonnet-5-5`, `claude-opus-5-5`, `claude-fable-5-2`, `claude-haiku-5-5` |
+| **Qwen (DashScope)** | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen4-max`, `qwen3.7-plus`, `qwen3.8-flash`, `qwen3.8-omni-flash` |
+| **Zhipu GLM** | `https://open.bigmodel.cn/api/paas/v4` | `glm-5.3`, `glm-5.3-Flash`, `glm-5`, `glm-4.7-flash` |
+| **Google Gemini** | OpenAI-compatible gateway | `gemini-3.8-flash`, `gemini-3-pro`, `gemini-3.1-pro-preview` |
+
+---
+
+## 🏗 Architecture
+
+```mermaid
+flowchart LR
+    U[Problem / PDF / CSV / XLSX / MAT] --> API[FastAPI + SQLite + SSE]
+    API --> A[1. Analyst<br/>Task Decomposition · RAG]
+    A --> M[2. Modeler<br/>Hybrid Paper RAG · Tavily]
+    M --> C[3. Coder ReAct<br/>MCP Sandbox · Live Re-Run · Verification]
+    C --> W[4. Writer Dual-Template<br/>MCM English / CUMCM Chinese]
+    W --> UI[Next.js Studio<br/>Dual-Pane KaTeX · Zip Bundle]
 ```
 
 ---
 
-## 🧪 Verification
+## 🧪 Tests &amp; License
 
 ```bash
 python -m unittest discover -s tests -p "test_*.py"
 ```
 
----
-
-## 📄 License
-
-Released under the [MIT License](LICENSE). If MathAgent helps your modeling team save precious contest hours, a **⭐ Star** is greatly appreciated!
+Released under the [MIT License](LICENSE). If **MathAgent Studio** saves your team valuable competition hours, a **⭐ Star** helps others discover it!

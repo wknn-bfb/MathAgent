@@ -1,46 +1,82 @@
 <div align="center">
 
-# 📐 MathAgent Studio · 数学建模多智能体协作工作台
+# 📐 MathAgent Studio
 
-**面向 CUMCM（全国大学生数学建模竞赛）与 MCM/ICM（美国大学生数学建模竞赛）的开源全栈 AI 建模平台**
+### 面向 **MCM/ICM 美赛** 与 **CUMCM 国赛** 的开源多智能体数学建模工作台
 
-**赛题理解 → 混合 RAG 建模 → 沙箱求解与调参 → 双栏 KaTeX 论文与 LaTeX 三线表一键交付**
+> **题目拆解 → 混合 RAG 建模 → 安全沙箱求解与秒级调参 → 双栏 KaTeX 写作与 `booktabs` 三线表一键交付**
 
-[简体中文](README.md) · [English (MCM/ICM Edition)](README_EN.md) · [🌐 在线零配置 Demo 预览](https://wknn-bfb.github.io/MathAgent/)
+<p>
+  <a href="https://wknn-bfb.github.io/MathAgent/"><strong>🌐 在线零配置 Demo 预览</strong></a>
+  ·
+  <a href="README_EN.md"><strong>📖 English (MCM/ICM Edition)</strong></a>
+  ·
+  <a href="#-快速开始"><strong>🐳 Docker 一键启动</strong></a>
+  ·
+  <a href="#-2026-byok-模型搭配指南"><strong>🤖 模型配置推荐</strong></a>
+</p>
 
-[![Python](https://img.shields.io/badge/Python-3.10+-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.135-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
-[![Next.js](https://img.shields.io/badge/Next.js-15-000000?logo=nextdotjs&logoColor=white)](https://nextjs.org/)
-[![LangGraph](https://img.shields.io/badge/LangGraph-0.3.21-FF6B00)](https://github.com/langchain-ai/langgraph)
-[![Docker](https://img.shields.io/badge/Docker-Compose_Ready-2496ED?logo=docker&logoColor=white)](#docker-一键启动推荐实战)
-[![License: MIT](https://img.shields.io/badge/License-MIT-22C55E.svg)](LICENSE)
+[![Python](https://img.shields.io/badge/Python-3.10+-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-0.135-009688?style=flat-square&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
+[![Next.js](https://img.shields.io/badge/Next.js-15-111827?style=flat-square&logo=nextdotjs&logoColor=white)](https://nextjs.org/)
+[![LangGraph](https://img.shields.io/badge/LangGraph-0.3.21-FF6B00?style=flat-square)](https://github.com/langchain-ai/langgraph)
+[![Docker](https://img.shields.io/badge/Docker-Compose_Ready-2496ED?style=flat-square&logo=docker&logoColor=white)](#-方式一docker-一键启动完整版推荐参赛队伍)
+[![License: MIT](https://img.shields.io/badge/License-MIT-22C55E?style=flat-square)](LICENSE)
 
 </div>
 
 ---
 
-## 🎯 为什么做 MathAgent？
+## 💡 为什么参赛队伍需要 MathAgent Studio？
 
-无论是在 **CUMCM 72 小时**还是 **MCM/ICM 96 小时**的真实赛场上，团队最消耗精力的往往不是“写不出一句话”，而是：**拆题漏约束、检索文献慢、代码跑出 NaN 或违背约束却不自知、最后两小时折腾 LaTeX 三线表和 Word 排版**。
+传统大模型套壳往往只是“一次性盲盒生成长文本”——漏掉约束、编造数据、代码报错、或者最后一晚折腾 LaTeX 三线表崩溃。**MathAgent Studio** 从实际参赛工作流出发，将全链路拆成**可暂停、可改表、可就地改代码、可溯源导出**的四个协作阶段：
 
-**MathAgent Studio** 不是一个“输入题目直接盲盒吐论文”的玩具，而是一套**可暂停、可改表、可就地改代码秒级重跑、双模板直接出 `.tex` / `.docx`** 的竞赛级人机协同工作台：
-
-| 核心痛点 | MathAgent Studio 解决方案 |
-| :--- | :--- |
-| **不想先填 Key / 先看真实效果** | 内置 **零配置全流程 Demo**（国赛 2023A + 美赛冷链选址完整产物与高精度图表），支持静态部署到 **GitHub Pages / Vercel** 免费在线围观 |
-| **国赛 + 美赛双战场** | 一键切换 **国赛 CUMCM 中文 (`ctexart`)** 与 **美赛 MCM/ICM 英文 (`article`)** 论文写作与导出模板 |
-| **大模型写的代码不敢直接交** | MCP 安全沙箱隔离执行 + **代码区直接修改并免 LLM 秒级重跑** + `[校验]` **约束条件逐条自动验算** |
-| **Word / Overleaf 最后排版崩溃** | 自动将符号表与数据表转为 LaTeX **`booktabs` 三线表** + `\label/\ref` 图表引用，一键打包 `paper.md + paper.tex + paper.docx + figures/*.png` |
-| **模型贵 / 隐私顾虑** | **BYOK 浏览器直管密钥**（支持 DeepSeek / OpenAI / Anthropic / 阿里百炼 Qwen / 智谱 / 本地 Ollama / 中转站），按 Agent 混搭模型，服务端 SQLite **永不落盘明文 Key** |
-| **Windows 配环境太麻烦** | 提供 **`docker compose up --build`** 一键启动全栈，内置预构建 ChromaDB + BM25 中文知识库 |
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h4>🎯 双赛场原生支持（CUMCM + MCM/ICM）</h4>
+      <ul>
+        <li>一键切换 <b>国赛 CUMCM 中文（<code>ctexart</code>）</b> 与 <b>美赛 MCM/ICM 英文（<code>article</code>）</b></li>
+        <li>自动将符号表/结果表转为标准 <b>LaTeX <code>booktabs</code> 三线表</b> 与 <code>\label/\ref</code> 图表引用</li>
+        <li>一键打包下载 <code>paper.md</code> + <code>paper.tex</code> + <code>paper.docx</code> + <code>figures/*.png</code></li>
+      </ul>
+    </td>
+    <td width="50%" valign="top">
+      <h4>🛡️ 真沙箱求解 &amp; 约束自动验算</h4>
+      <ul>
+        <li>基于 MCP 子进程隔离沙箱执行 SciPy / PuLP / Matplotlib</li>
+        <li>支持在代码框<b>直接修改几行代码后免 LLM 秒级重跑</b>，实时刷新输出与图表</li>
+        <li>自动解析 <code>[校验]</code> / <code>[Constraint]</code> 验算输出，约束违背即时标红拦截</li>
+      </ul>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h4>🔑 BYOK 隐私安全 &amp; 任意模型混搭</h4>
+      <ul>
+        <li>前端右上角直接配置各家 <code>Base URL / API Key / Model</code>，按 Agent 分工混搭</li>
+        <li>密钥仅保存在本地浏览器 <code>localStorage</code>，<b>服务端 SQLite 永不落盘明文 Key</b></li>
+        <li>支持 <b>Auto 全自动</b>、<b>逐步审阅暂停</b> 与 <b>秒级安全中止</b></li>
+      </ul>
+    </td>
+    <td width="50%" valign="top">
+      <h4>📚 开箱即用 45 道真题混合 RAG</h4>
+      <ul>
+        <li>仓库预置 <b>2015–2024 年 45 道 CUMCM 真题 PDF</b> 与 ChromaDB + BM25 混合索引</li>
+        <li>集成 <code>jieba</code> 数学建模领域词典分词 + RRF 融合排序 + 本地缓存离线加载</li>
+        <li>可选接入 <b>Tavily</b> 为建模方案实时检索最新前沿方法</li>
+      </ul>
+    </td>
+  </tr>
+</table>
 
 ---
 
-## ⚡ 两种使用方式：在线只读 Demo vs 本地完整版
+## 🚀 快速开始
 
-### 方式一：Docker 一键启动完整版（🎯 推荐实际参赛使用）
+### 🐳 方式一：Docker 一键启动完整版（推荐参赛队伍）
 
-适合所有参赛队伍在自己电脑 / 服务器一键拉起（无需手工配置 Python / PyTorch / Node.js 环境，API Key 与赛题数据全部留在本地）：
+无需本地折腾 Python、PyTorch 或 Node.js 环境，所有模型密钥、上传数据与导出论文全部留在自己电脑或校内服务器：
 
 ```bash
 git clone https://github.com/wknn-bfb/MathAgent.git
@@ -48,124 +84,111 @@ cd MathAgent
 docker compose up --build
 ```
 
-启动后浏览器打开：**`http://127.0.0.1:3000`**（后端 FastAPI Swagger 文档：`http://127.0.0.1:8000/docs`）。
+启动后访问：**`http://127.0.0.1:3000`**（API 文档：`http://127.0.0.1:8000/docs`）。
 
-### 方式二：零配置公网只读展示版（GitHub Pages / Vercel）
+### 🌐 方式二：零配置在线只读 Demo
 
-如果你希望部署一个**无需服务器、零运维成本、零安全风险**的公开 Showcase 网页供团队成员预览或社区体验，本仓库已内置纯前端静态导出支持：
+只想先看效果、不填任何 API Key？直接打开 GitHub Pages 演示站，完整体验已预置的 **国赛 2023A 定日镜场优化** 与 **美赛 MCM 冷链选址与灵敏度分析** 全阶段产物、源码与 KaTeX 双栏排版：
 
-- **GitHub Pages 自动构建**：仓库包含 [`.github/workflows/pages-demo.yml`](.github/workflows/pages-demo.yml)，在仓库 Settings → Pages 中将 Source 设为 **GitHub Actions** 即可自动生成静态预览站；
-- **Vercel 一键部署**：Root Directory 选择 `frontend`，环境变量配置 `NEXT_PUBLIC_STATIC_DEMO=true`，Build Command 使用默认 `npm run build`，Output Directory 填 `out` 即可。
+👉 **[https://wknn-bfb.github.io/MathAgent/](https://wknn-bfb.github.io/MathAgent/)**
 
-> 注：公网只读 Demo 仅展示预置的国赛 & 美赛完整跑通案例（支持切章节、看 KaTeX 公式、看源码与图表、下载示例 `.md`/`.tex`）；涉及运行自定义 Python 沙箱的完整建模能力请使用本地 Docker 或源码启动，避免公网沙箱安全风险。
+<details>
+<summary>📦 想自己托管静态 Demo 或用本地 Python/Node 源码启动？点此展开</summary>
+
+1. **GitHub Pages / Vercel 静态托管**
+   - **GitHub Pages**：在仓库 `Settings → Pages → Source` 选择 **GitHub Actions**，自带工作流 [`.github/workflows/pages-demo.yml`](.github/workflows/pages-demo.yml) 会自动构建静态站点；
+   - **Vercel**：Root Directory 填 `frontend`，环境变量设 `NEXT_PUBLIC_STATIC_DEMO=true`，Output Directory 填 `out`。
+   - *安全说明：静态网页仅做零后端安全展示，运行个人赛题与 Python 沙箱请使用本地 Docker 或源码启动。*
+
+2. **本地源码运行（Python 3.10+ & Node.js 18+）**
+   ```bash
+   pip install -r requirements.txt
+   cd frontend && npm install && cd ..
+   python start.py
+   ```
+   Windows PowerShell 也可直接运行 `./scripts/dev.ps1`；可选参考 [`.env.example`](.env.example) 设置后端兜底环境变量。
+
+</details>
+
+---
+
+## 🤖 2026 BYOK 模型搭配指南
+
+点击页面右上角 **「配置 API Key」**，既可全局使用单个模型，也可开启 **「分 Agent 独立覆盖」** 组合出最优性价比（`Writer` 若使用多模态模型将自动直读高清图表撰写分析）：
+
+### 推荐组合套餐
+
+| 场景定位 | `Analyst`（拆解） &amp; `Modeler`（选型） | `Coder`（编程求解） | `Writer`（多模态论文撰写） |
+| :--- | :--- | :--- | :--- |
+| **💰 极致性价比（主力推荐）** | `deepseek-flash` | `deepseek-v4-pro` | `deepseek-flash` 或 `qwen3.8-omni-flash` |
+| **🏆 复杂机理/美赛英文冲奖** | `gpt-6.2-sol` / `deepseek-v4-pro` | `claude-sonnet-5-5` / `gpt-6.2-astra` | `claude-opus-5-5` / `gpt-6.1-terra` |
+| **🏠 全离线私有化部署** | Ollama `qwen3.8:27b` | Ollama `qwen3.8:27b` | Ollama `qwen3.8:27b`（纯文本） |
+
+### 主流兼容平台参考 Model ID
+
+> 模型迭代较快，下表整理自各平台最新官方 API 文档，实际使用时以各平台控制台为准，也可随时在前端下拉框手动输入任意模型名并点击 **「测试默认连接」** 验证。
+
+| 服务商 | Base URL | 推荐 Model ID | 视觉看图 |
+| :--- | :--- | :--- | :---: |
+| **DeepSeek** | `https://api.deepseek.com/v1` | `deepseek-flash`（V4.1 Flash）、`deepseek-v4-pro` | `flash` 支持 |
+| **OpenAI** | `https://api.openai.com/v1` | `gpt-6.2-sol`、`gpt-6.2-astra`、`gpt-6.1-terra`、`gpt-6-luna` | ✅ |
+| **Anthropic Claude** | `https://api.anthropic.com` | `claude-sonnet-5-5`、`claude-opus-5-5`、`claude-fable-5-2`、`claude-haiku-5-5` | ✅ |
+| **阿里百炼 (Qwen)** | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen4-max`、`qwen3.7-plus`、`qwen3.8-flash`、`qwen3.8-omni-flash` | `qwen4` / `omni` |
+| **智谱 GLM** | `https://open.bigmodel.cn/api/paas/v4` | `glm-5.3`、`glm-5.3-Flash`、`glm-5`、`glm-4.7-flash` | `GLM-5` / `v` |
+| **Google Gemini** | OpenAI 兼容网关 / 中转 | `gemini-3.8-flash`、`gemini-3-pro`、`gemini-3.1-pro-preview` | ✅ |
+| **本地 Ollama** | `http://127.0.0.1:11434/v1` | `qwen3.8:27b`、`qwen2.5:14b`、`llama3.1:8b` | 视权重而定 |
 
 ---
 
 ## 🏗 系统架构
 
-```
-赛题文本 / PDF / CSV / XLSX / MAT
-               │
-               ▼
-┌────────────────────────────────────────────────────────┐
-│           FastAPI + SQLite + SSE 事件总线               │
-│   (Auto 全自动 · 逐步审阅暂停 · 秒级安全中止 · 方案克隆) │
-└────┬─────────────────────┬────────────────────┬────────┘
-     │                     │                    │
-     ▼                     ▼                    ▼
-┌──────────┐        ┌──────────┐        ┌────────────────┐
-│ Analyst  │        │ Modeler  │        │ Coder (ReAct)  │
-│ 小问拆解 │        │ Hybrid   │        │ MCP 安全沙箱   │
-│ 赛题 RAG │        │ 论文 RAG │        │ 跨小问参数传递 │
-│ 约束表格 │        │ + Tavily │        │ 就地微调秒重跑 │
-└────┬─────┘        └────┬─────┘        │ 约束逐条验算   │
-     │                   │              └───────┬────────┘
-     └───────────────────┼──────────────────────┘
-                         ▼
-          ┌──────────────────────────────┐
-          │   Writer Agent (双模板引擎)   │
-          │  CUMCM 中文  /  MCM 英文     │
-          │  多模态直读图表 / 纯文本降级  │
-          └──────────────┬───────────────┘
-                         ▼
-          ┌──────────────────────────────┐
-          │  Next.js Studio (4 阶段交互)  │
-          │  KaTeX 双栏写作 · Zip 打包导出 │
-          └──────────────────────────────┘
+```mermaid
+flowchart LR
+    U[赛题 / PDF / CSV / XLSX / MAT] --> API[FastAPI + SQLite + SSE]
+    API --> A[1. Analyst<br/>小问拆解 · 赛题 RAG]
+    A --> M[2. Modeler<br/>Hybrid 论文 RAG · Tavily]
+    M --> C[3. Coder ReAct<br/>MCP 沙箱 · 在线调参 · 约束验算]
+    C --> W[4. Writer 双模板<br/>CUMCM 中文 / MCM 英文]
+    W --> UI[Next.js Studio<br/>KaTeX 双栏 · Zip 一键导出]
 ```
 
 ---
 
-## 📊 自带历年真题与预构建 RAG 知识库
+## 📊 预置历年真题库 &amp; 项目结构
 
-**开箱即用**：仓库直接附带 **2015–2024 共 10 年、45 道 CUMCM 完整真题 PDF**（位于 `data/problems/`）以及预构建好的 **ChromaDB (`BAAI/bge-small-zh-v1.5`) + Jieba 领域分词 BM25** 混合检索索引（首次运行离线优先加载本地缓存）。
+仓库内置 **2015–2024 共 45 道 CUMCM 完整真题**（`data/problems/`）与预构建混合检索索引（`rag/chroma_store/` + `rag/bm25_index.pkl`）。
 
-| 年份 | A 题 | B 题 | C 题 | D 题 | E 题 |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| 2015–2018 | ✅ | ✅ | ✅ | ✅ | — |
-| 2019–2024 | ✅ | ✅ | ✅ | ✅ | ✅ |
+<details>
+<summary>📁 查看完整目录结构与测试命令</summary>
 
----
-
-## 🛠 本地源码启动（开发者）
-
-### 环境要求
-- Python **3.10+**
-- Node.js **18+**
-
-### 安装与启动
-
-```bash
-git clone https://github.com/wknn-bfb/MathAgent.git
-cd MathAgent
-
-pip install -r requirements.txt
-cd frontend && npm install && cd ..
-
-python start.py
-```
-
-Windows PowerShell 用户也可直接运行 `./scripts/dev.ps1`。启动后访问 `http://127.0.0.1:3000`。
-
-### BYOK 模型配置推荐（性价比 & 冲击奖项混搭）
-
-点击页面右上角 **「配置 API Key」**，支持为不同 Agent 混搭模型：
-- **性价比推荐**：`Analyst / Modeler / Coder` 使用 `deepseek-chat`（或 `qwen-plus`），`Writer` 使用支持视觉的 `gpt-4o` / `qwen-vl-max` / `claude-sonnet-4-20250514`，让 Writer 自动读图撰写分析；
-- **纯本地离线**：选择 `Ollama` 模板接入本地模型（如 `qwen2.5:14b`）；
-- **联网增强**：可选填入 `Tavily API Key`，为 Modeler 补充实时最新文献方法。
-
----
-
-## 📁 目录结构
-
-```
+```text
 MathAgent/
-├── config.py                  # 全局配置（路径、默认模型、多模态判定）
-├── mcp_server.py              # MCP 隔离沙箱工具（python_executor / plot_generator / web_search）
+├── config.py                  # 全局配置（路径、默认模型、多模态前缀匹配）
+├── mcp_server.py              # MCP 安全沙箱工具（python_executor / plot_generator / web_search）
 ├── start.py                   # 前后端一键启动脚本（FastAPI + Next.js）
-├── docker-compose.yml         # 容器化一键编排
+├── docker-compose.yml         # Docker 全栈编排
 ├── Dockerfile.backend / Dockerfile.frontend
 │
 ├── agents/                    # 四阶段智能体（Analyst / Modeler / Coder / Writer）
 ├── graph/pipeline.py          # LangGraph 状态机（断点续跑、逐步暂停、秒级安全中止）
 ├── rag/                       # Jieba 领域分词 + ChromaDB + BM25 + RRF 混合检索
-├── api/                       # FastAPI REST + SSE 接口、SQLite 持久化、Demo 快照与样例
-├── utils/                     # BYOK 模型工厂、PDF/CSV/XLSX/MAT EDA、booktabs 学术导出器
-├── frontend/                  # Next.js + TypeScript + Tailwind v4 + KaTeX 工作台
+├── api/                       # FastAPI REST + SSE、SQLite 持久化、Demo 快照与样例
+├── utils/                     # BYOK 工厂、PDF/表格 EDA、booktabs 学术交付导出器
+├── frontend/                  # Next.js 15 + TypeScript + Tailwind v4 + KaTeX 工作台
 ├── data/problems/             # 2015–2024 年 45 道 CUMCM 真题 PDF
-└── tests/                     # 53 项自动化单元测试与端到端 HTTP 回归测试
+└── tests/                     # 53 项自动化单元测试与端到端回归测试
 ```
 
----
-
-## 🧪 运行测试
+运行自动化测试：
 
 ```bash
 python -m unittest discover -s tests -p "test_*.py"
 ```
 
+</details>
+
 ---
 
-## 📄 开源协议与致谢
+## 📄 开源协议
 
-本项目基于 [MIT License](LICENSE) 开源。如果 **MathAgent** 在你的国赛 / 美赛备赛或研究中帮上了忙，欢迎点一颗 **⭐ Star** 支持我们继续迭代！
+基于 [MIT License](LICENSE) 开源。如果 **MathAgent Studio** 帮你的队伍节省了国赛或美赛的宝贵时间，欢迎点一颗 **⭐ Star** 支持我们！

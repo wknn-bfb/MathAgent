@@ -31,16 +31,24 @@ MULTIMODAL_MODELS = {
 }
 
 _MULTIMODAL_PREFIXES = (
+    "deepseek-flash",
     "gpt-4o",
     "gpt-4.1",
     "gpt-5",
+    "gpt-6",
     "claude-3",
     "claude-sonnet",
     "claude-opus",
     "claude-haiku",
+    "claude-fable",
     "qwen-vl",
     "qwen2.5-vl",
+    "qwen3.8-omni",
+    "qwen4-max",
     "glm-4v",
+    "glm-4.5v",
+    "glm-4.6v",
+    "glm-5",
     "gemini-",
 )
 
