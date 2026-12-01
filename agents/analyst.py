@@ -22,10 +22,10 @@ sys.path.insert(0, str(ROOT))
 
 import config
 from rag.retriever import multi_query_retrieve, COLLECTION_PROBLEMS
+from utils.llm_factory import create_chat_model, track_usage, use_runtime_llm_config
 
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
-from langchain_openai import ChatOpenAI
 
 
 # ── Prompt ───────────────────────────────────────────────────────────────────
@@ -67,14 +67,9 @@ ANALYST_HUMAN = """赛题文本：
 
 # ── LLM 初始化 ────────────────────────────────────────────────────────────────
 
-def _get_llm(temperature: float = 0.3) -> ChatOpenAI:
-    """初始化 DeepSeek LLM（复用 OpenAI 接口）"""
-    return ChatOpenAI(
-        model=config.ANALYST_MODEL,
-        api_key=config.DEEPSEEK_API_KEY,
-        base_url=config.DEEPSEEK_BASE_URL,
-        temperature=temperature,
-    )
+def _get_llm(temperature: float = 0.3, llm_config: dict | None = None):
+    """按运行时配置初始化 Analyst LLM"""
+    return create_chat_model("analyst", runtime_cfg=llm_config, temperature=temperature)
 
 
 # ── RAG 上下文构建 ────────────────────────────────────────────────────────────
@@ -195,6 +190,7 @@ def run_analyst(
     data_context: str = "",
     feedback_note: str = "",
     on_event=None,
+    llm_config: dict | None = None,
 ) -> dict:
     """
     运行 Analyst Agent，返回标准化输出 JSON。
@@ -230,66 +226,68 @@ def run_analyst(
         if on_event:
             on_event(line)
 
-    # ── Step 1：快速拆解小问，获取 RAG 查询列表 ──────────────────────
-    _log("Step 1：拆解小问目标...")
-    decompose_chain = _build_decompose_chain()
+    with use_runtime_llm_config(llm_config), track_usage() as usage:
+        # ── Step 1：快速拆解小问，获取 RAG 查询列表 ──────────────────────
+        _log("Step 1：拆解小问目标...")
+        decompose_chain = _build_decompose_chain()
 
-    enriched_problem = problem_text
-    if data_context:
-        enriched_problem += f"\n\n【附件数据结构摘要】\n{data_context}"
-    if feedback_note:
-        enriched_problem += f"\n\n【人工补充指导】\n{feedback_note}"
+        enriched_problem = problem_text
+        if data_context:
+            enriched_problem += f"\n\n【附件数据结构摘要】\n{data_context}"
+        if feedback_note:
+            enriched_problem += f"\n\n【人工补充指导】\n{feedback_note}"
 
-    try:
-        decompose_raw = decompose_chain.invoke({"problem_text": problem_text[:2000]})
-        decompose_parsed = _parse_json_output(decompose_raw)
-        objectives_for_rag = decompose_parsed.get("objectives", [])
-    except Exception as e:
-        _log(f"  小问拆解失败（{e}），使用全文作为单一查询")
-        objectives_for_rag = [problem_text[:200]]
+        try:
+            decompose_raw = decompose_chain.invoke({"problem_text": problem_text[:2000]})
+            decompose_parsed = _parse_json_output(decompose_raw)
+            objectives_for_rag = decompose_parsed.get("objectives", [])
+        except Exception as e:
+            _log(f"  小问拆解失败（{e}），使用全文作为单一查询")
+            objectives_for_rag = [problem_text[:200]]
 
-    _log(f"  拆解出 {len(objectives_for_rag)} 个小问目标")
+        _log(f"  拆解出 {len(objectives_for_rag)} 个小问目标")
 
-    # ── Step 2：Multi-Query RAG 检索 ─────────────────────────────────
-    _log("Step 2：Multi-Query RAG 检索...")
-    try:
-        rag_hits = multi_query_retrieve(objectives_for_rag, COLLECTION_PROBLEMS)
-        rag_sources = _extract_retrieved_sources(rag_hits)
-        _log(f"  命中 {len(rag_hits)} 个片段，来源：{rag_sources}")
-    except Exception as e:
-        _log(f"  RAG 检索失败（{e}），降级为无 RAG 模式")
-        rag_hits    = []
-        rag_sources = []
+        # ── Step 2：Multi-Query RAG 检索 ─────────────────────────────────
+        _log("Step 2：Multi-Query RAG 检索...")
+        try:
+            rag_hits = multi_query_retrieve(objectives_for_rag, COLLECTION_PROBLEMS)
+            rag_sources = _extract_retrieved_sources(rag_hits)
+            _log(f"  命中 {len(rag_hits)} 个片段，来源：{rag_sources}")
+        except Exception as e:
+            _log(f"  RAG 检索失败（{e}），降级为无 RAG 模式")
+            rag_hits    = []
+            rag_sources = []
 
-    rag_context = _build_rag_context(rag_hits)
+        rag_context = _build_rag_context(rag_hits)
 
-    # ── Step 3：主分析 Chain ──────────────────────────────────────────
-    _log("Step 3：LLM 分析中...")
-    analyst_chain = _build_analyst_chain()
+        # ── Step 3：主分析 Chain ──────────────────────────────────────────
+        _log("Step 3：LLM 分析中...")
+        analyst_chain = _build_analyst_chain()
 
-    try:
-        analyst_raw = analyst_chain.invoke({
-            "problem_text": enriched_problem,
-            "rag_context":  rag_context,
-        })
-        parsed  = _parse_json_output(analyst_raw)
-        output  = _validate_and_fill(parsed, rag_sources, sub_questions=objectives_for_rag)
-    except Exception as e:
-        _log(f"  LLM 调用失败：{e}")
-        output = _validate_and_fill({}, rag_sources, sub_questions=objectives_for_rag)
-        output["_llm_error"] = str(e)
+        try:
+            analyst_raw = analyst_chain.invoke({
+                "problem_text": enriched_problem,
+                "rag_context":  rag_context,
+            })
+            parsed  = _parse_json_output(analyst_raw)
+            output  = _validate_and_fill(parsed, rag_sources, sub_questions=objectives_for_rag)
+        except Exception as e:
+            _log(f"  LLM 调用失败：{e}")
+            output = _validate_and_fill({}, rag_sources, sub_questions=objectives_for_rag)
+            output["_llm_error"] = str(e)
 
     elapsed_ms = int((time.time() - start) * 1000)
     _log(f"  完成，耗时 {elapsed_ms}ms")
 
-    # tokens_used 是近似值：DeepSeek 不在 invoke 返回里直接暴露 token 数
-    # 用字符数 / 3 粗略估算（中文约 1.5 字/token，英文约 4 字/token）
     tokens_approx = len(problem_text + rag_context) // 3
+    usage_dict = usage.to_dict()
+    tokens_used = usage_dict["total_tokens"] or tokens_approx
 
     return {
         "agent":       "Analyst",
         "stage":       "problem_analysis",
         "output":      output,
-        "tokens_used": tokens_approx,
+        "tokens_used": tokens_used,
+        "usage":       usage_dict,
         "elapsed_ms":  elapsed_ms,
     }

@@ -39,13 +39,20 @@ _MULTIMODAL_PREFIXES = (
     "claude-opus",
     "claude-haiku",
     "qwen-vl",
+    "qwen2.5-vl",
     "glm-4v",
+    "gemini-",
 )
 
 
+def is_model_multimodal(model_name: str | None) -> bool:
+    name = (model_name or "").strip()
+    lower = name.lower()
+    return name in MULTIMODAL_MODELS or lower.startswith(_MULTIMODAL_PREFIXES)
+
+
 def writer_is_multimodal() -> bool:
-    model = (WRITER_MODEL or "").lower()
-    return WRITER_MODEL in MULTIMODAL_MODELS or model.startswith(_MULTIMODAL_PREFIXES)
+    return is_model_multimodal(WRITER_MODEL)
 
 
 # ── API 密钥 ──────────────────────────────────────────────────────

@@ -23,11 +23,16 @@ ROOT = Path(__file__).parent.parent.resolve()
 sys.path.insert(0, str(ROOT))
 
 import config
+from utils.llm_factory import (
+    create_chat_model,
+    is_writer_multimodal,
+    resolve_agent_config,
+    track_usage,
+    use_runtime_llm_config,
+)
 
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
-from langchain_openai import ChatOpenAI
-from langchain_anthropic import ChatAnthropic
 
 
 # ── Prompt ───────────────────────────────────────────────────────────────────
@@ -154,39 +159,14 @@ MODEL_FORMULATION_HUMAN = """题目背景：{background}
 
 # ── LLM 初始化 ────────────────────────────────────────────────────────────────
 
-def _get_writer_llm():
-    """
-    根据 WRITER_MODEL 初始化对应的 LLM 客户端。
-    支持 Anthropic Claude 和 OpenAI 兼容接口。
-    """
-    model = config.WRITER_MODEL
-
-    if model.startswith("claude"):
-        return ChatAnthropic(
-            model=model,
-            api_key=config.ANTHROPIC_API_KEY,
-            temperature=0.5,   # 写作任务适度提高温度，增加表达多样性
-            max_tokens=2000,
-        )
-    else:
-        # OpenAI / DeepSeek 兼容接口
-        base_url = (
-            config.DEEPSEEK_BASE_URL
-            if "deepseek" in model.lower()
-            else None
-        )
-        api_key = (
-            config.DEEPSEEK_API_KEY
-            if "deepseek" in model.lower()
-            else config.OPENAI_API_KEY
-        )
-        return ChatOpenAI(
-            model=model,
-            api_key=api_key,
-            base_url=base_url,
-            temperature=0.5,
-            max_tokens=2000,
-        )
+def _get_writer_llm(llm_config: dict | None = None):
+    """根据运行时配置初始化 Writer LLM（支持 Anthropic 与 OpenAI 兼容接口）"""
+    return create_chat_model(
+        "writer",
+        runtime_cfg=llm_config,
+        temperature=0.5,
+        max_tokens=2000,
+    )
 
 
 # ── 上下文处理 ────────────────────────────────────────────────────────────────
@@ -510,6 +490,7 @@ def run_writer(
     verbose: bool = True,
     feedback_note: str = "",
     on_event=None,
+    llm_config: dict | None = None,
 ) -> dict:
     """
     运行 Writer Agent。
@@ -545,46 +526,48 @@ def run_writer(
         if on_event:
             on_event(line)
 
-    # ── 判断模式 ──────────────────────────────────────────────────
-    has_images = bool(writer_context.get("plots") or writer_context.get("image_base64"))
-    is_multimodal = config.writer_is_multimodal() and has_images
-    mode = "multimodal" if is_multimodal else "text"
-    _log(f"模式：{mode}（WRITER_MODEL={config.WRITER_MODEL}）")
+    with use_runtime_llm_config(llm_config), track_usage() as usage:
+        resolved_writer = resolve_agent_config("writer", llm_config)
+        has_images = bool(writer_context.get("plots") or writer_context.get("image_base64"))
+        is_multimodal = is_writer_multimodal(llm_config) and has_images
+        mode = "multimodal" if is_multimodal else "text"
+        _log(f"模式：{mode}（WRITER_MODEL={resolved_writer['model']}）")
 
-    # ── 初始化 LLM ────────────────────────────────────────────────
-    try:
-        llm = _get_writer_llm()
-    except Exception as e:
-        _log(f"LLM 初始化失败：{e}")
-        return {
-            "agent": "Writer",
-            "stage": "paper_generation",
-            "output": {
-                "abstract":            f"（Writer LLM 初始化失败：{e}）",
-                "problem_restatement": "",
-                "assumptions_section": "",
-                "notations_table":     "",
-                "model_formulation":   "",
-                "result_analysis":     "",
-                "mode":                mode,
-                "_error":              str(e),
-            },
-            "tokens_used": 0,
-            "elapsed_ms":  int((time.time() - start) * 1000),
-        }
+        # ── 初始化 LLM ────────────────────────────────────────────────
+        try:
+            llm = _get_writer_llm()
+        except Exception as e:
+            _log(f"LLM 初始化失败：{e}")
+            return {
+                "agent": "Writer",
+                "stage": "paper_generation",
+                "output": {
+                    "abstract":            f"（Writer LLM 初始化失败：{e}）",
+                    "problem_restatement": "",
+                    "assumptions_section": "",
+                    "notations_table":     "",
+                    "model_formulation":   "",
+                    "result_analysis":     "",
+                    "mode":                mode,
+                    "_error":              str(e),
+                },
+                "tokens_used": 0,
+                "usage":       usage.to_dict(),
+                "elapsed_ms":  int((time.time() - start) * 1000),
+            }
 
-    eff_note = feedback_note or writer_context.get("feedback_note", "")
+        eff_note = feedback_note or writer_context.get("feedback_note", "")
 
-    # ── 依次生成完整论文核心章节 ──────────────────────────────────
-    abstract            = _generate_abstract(writer_context, llm, is_multimodal, verbose, on_event=on_event)
-    _log("生成问题重述与分析...")
-    problem_restatement = _generate_problem_restatement(writer_context, llm, feedback_note=eff_note)
-    assumptions_section = _generate_assumptions(writer_context, llm, verbose)
-    _log("生成符号说明表...")
-    notations_table     = _generate_notations_table(writer_context, llm)
-    _log("生成模型建立与求解...")
-    model_formulation   = _generate_model_formulation(writer_context, llm, feedback_note=eff_note)
-    result_analysis     = _generate_result_analysis(writer_context, llm, is_multimodal, verbose, on_event=on_event)
+        # ── 依次生成完整论文核心章节 ──────────────────────────────────
+        abstract            = _generate_abstract(writer_context, llm, is_multimodal, verbose, on_event=on_event)
+        _log("生成问题重述与分析...")
+        problem_restatement = _generate_problem_restatement(writer_context, llm, feedback_note=eff_note)
+        assumptions_section = _generate_assumptions(writer_context, llm, verbose)
+        _log("生成符号说明表...")
+        notations_table     = _generate_notations_table(writer_context, llm)
+        _log("生成模型建立与求解...")
+        model_formulation   = _generate_model_formulation(writer_context, llm, feedback_note=eff_note)
+        result_analysis     = _generate_result_analysis(writer_context, llm, is_multimodal, verbose, on_event=on_event)
 
     elapsed_ms = int((time.time() - start) * 1000)
     _log(f"完成，耗时 {elapsed_ms}ms")
@@ -595,6 +578,8 @@ def run_writer(
             notations_table, model_formulation, result_analysis,
         )
     )
+    usage_dict = usage.to_dict()
+    tokens_used = usage_dict["total_tokens"] or (all_text_len // 3)
     return {
         "agent": "Writer",
         "stage": "paper_generation",
@@ -607,7 +592,8 @@ def run_writer(
             "result_analysis":     result_analysis,
             "mode":                mode,
         },
-        "tokens_used": all_text_len // 3,
+        "tokens_used": tokens_used,
+        "usage":       usage_dict,
         "elapsed_ms":  elapsed_ms,
     }
 

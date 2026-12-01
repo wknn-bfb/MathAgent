@@ -334,29 +334,20 @@ def _extract_b64(stdout: str) -> str:
 
 def _generate_plot_description(plot_code: str) -> str:
     """
-    调用 DeepSeek 根据绘图代码生成图表文字描述。
-    降级：若 API 调用失败，返回空字符串（不阻断主流程）。
+    调用运行时配置的 Coder LLM 根据绘图代码生成图表文字描述。
+    降级：若 API 调用失败，返回说明字符串（不阻断主流程）。
     """
     try:
-        from openai import OpenAI
-        client = OpenAI(
-            api_key=config.DEEPSEEK_API_KEY,
-            base_url=config.DEEPSEEK_BASE_URL,
-        )
+        from utils.llm_factory import create_chat_model
+        llm = create_chat_model("coder", temperature=0.3, max_tokens=150)
         prompt = (
             "以下是一段 matplotlib 绘图代码，请用 1-2 句话描述这张图表展示的内容，"
             "重点说明数据趋势、峰值、关键转折点等信息。不要描述代码本身，只描述图表内容。\n\n"
             f"```python\n{plot_code}\n```"
         )
-        resp = client.chat.completions.create(
-            model=config.CODER_MODEL,
-            messages=[{"role": "user", "content": prompt}],
-            max_tokens=150,
-            temperature=0.3,
-        )
-        return resp.choices[0].message.content.strip()
+        resp = llm.invoke(prompt)
+        return str(getattr(resp, "content", resp)).strip()
     except Exception as e:
-        # 描述生成失败不影响图片返回
         return f"（图表描述生成失败：{e}）"
 
 
@@ -384,16 +375,18 @@ def web_search(query: str, max_results: int = 3) -> dict:
     """
     max_results = min(max_results, 3)  # 强制上限 3 条
 
-    if not config.TAVILY_API_KEY:
+    from utils.llm_factory import resolve_tavily_key
+    tavily_key = resolve_tavily_key()
+    if not tavily_key:
         return {
             "results": [],
             "success": False,
-            "error":   "TAVILY_API_KEY 未配置，请在 .env 文件中添加",
+            "error":   "TAVILY_API_KEY 未配置，请在模型设置或 .env 文件中添加",
         }
 
     try:
         from tavily import TavilyClient
-        client  = TavilyClient(api_key=config.TAVILY_API_KEY)
+        client  = TavilyClient(api_key=tavily_key)
         response = client.search(
             query=query,
             max_results=max_results,

@@ -29,10 +29,10 @@ from mcp_server import (
     web_search      as _web_search,
     cleanup_session,
 )
+from utils.llm_factory import create_chat_model, track_usage, use_runtime_llm_config
 
 from langchain_core.tools import tool
 from langchain_core.messages import HumanMessage
-from langchain_openai import ChatOpenAI
 from langgraph.prebuilt import create_react_agent
 
 
@@ -101,13 +101,8 @@ CODER_SYSTEM = """你是一位数学建模竞赛的代码实现专家，擅长�
 
 # ── LLM 初始化 ────────────────────────────────────────────────────────────────
 
-def _get_llm() -> ChatOpenAI:
-    return ChatOpenAI(
-        model=config.CODER_MODEL,
-        api_key=config.DEEPSEEK_API_KEY,
-        base_url=config.DEEPSEEK_BASE_URL,
-        temperature=0.2,   # 代码生成用低温度，减少随机性
-    )
+def _get_llm(llm_config: dict | None = None):
+    return create_chat_model("coder", runtime_cfg=llm_config, temperature=0.2)
 
 
 # ── 上下文构建 ────────────────────────────────────────────────────────────────
@@ -407,18 +402,9 @@ def _generate_numerical_analysis(
     )
 
     try:
-        from openai import OpenAI
-        client = OpenAI(
-            api_key=config.DEEPSEEK_API_KEY,
-            base_url=config.DEEPSEEK_BASE_URL,
-        )
-        resp = client.chat.completions.create(
-            model=config.CODER_MODEL,
-            messages=[{"role": "user", "content": prompt}],
-            max_tokens=200,
-            temperature=0.3,
-        )
-        return resp.choices[0].message.content.strip()
+        llm = create_chat_model("coder", temperature=0.3, max_tokens=200)
+        resp = llm.invoke(prompt)
+        return str(getattr(resp, "content", resp)).strip()
     except Exception as e:
         return f"（数值分析生成失败：{e}）"
 
@@ -432,9 +418,10 @@ def _run_react_step(
     verbose: bool,
     step_label: str,
     on_event=None,
+    cancel_event=None,
 ) -> dict:
     """
-    执行单个小问的 ReAct 循环（支持实时工具调用事件回调）。
+    执行单个小问的 ReAct 循环（支持实时工具调用事件回调与取消检测）。
     返回该步骤的代码、工具输出及图表路径摘要。
     """
     def _log(msg: str):
@@ -451,7 +438,7 @@ def _run_react_step(
     run_cfg = {"recursion_limit": (config.MAX_RETRY + 1) * 4}
 
     try:
-        if hasattr(agent, "stream") and on_event is not None:
+        if hasattr(agent, "stream") and (on_event is not None or cancel_event is not None):
             messages = []
             seen_msg_keys: set[str] = set()
 
@@ -473,6 +460,9 @@ def _run_react_step(
                 config=run_cfg,
                 stream_mode="updates",
             ):
+                if cancel_event is not None and cancel_event.is_set():
+                    _log(f"  {step_label} 收到中止信号，停止 ReAct 循环")
+                    break
                 if not isinstance(chunk, dict):
                     continue
                 for _node_name, payload in chunk.items():
@@ -567,6 +557,8 @@ def run_coder(
     data_context: str = "",
     feedback_note: str = "",
     on_event=None,
+    llm_config: dict | None = None,
+    cancel_event=None,
 ) -> dict:
     """
     运行 Coder Agent。
@@ -638,7 +630,7 @@ def run_coder(
     _log(f"会话 ID：{session_id}，共 {len(objectives)} 个小问"
          + (f"（仅重算：{sorted(target_set)}）" if target_set else ""))
 
-    # ── 构建 ReAct Agent ──────────────────────────────────────────
+    # ── 构建 ReAct Agent（绑定运行时 LLM 配置与 Token 统计）────────
     context = _build_context(
         analyst_output,
         modeler_output,
@@ -647,140 +639,167 @@ def run_coder(
     )
     system_prompt = CODER_SYSTEM.format(context=context)
 
-    llm   = _get_llm()
-    agent = create_react_agent(llm, TOOLS, prompt=system_prompt)
+    cancelled = False
+    step_results = []
+    needs_review = False
 
-    # ── 按小问分步执行（含跨小问传递 + 求解自检）─────────────────────
-    step_results   = []
-    needs_review   = False
+    with use_runtime_llm_config(llm_config), track_usage() as usage:
+        llm   = _get_llm()
+        agent = create_react_agent(llm, TOOLS, prompt=system_prompt)
 
-    for i, objective in enumerate(objectives):
-        sub_q_num  = i + 1
-        step_label = f"[小问 {sub_q_num}/{len(objectives)}]"
-
-        if target_set is not None and sub_q_num not in target_set and sub_q_num in prev_subs:
-            prev_item = prev_subs[sub_q_num]
-            _log(f"{step_label} 复用已有结果")
-            plot_path = prev_item.get("plot_path", "")
-            img_b64 = ""
-            if plot_path and Path(plot_path).exists():
-                img_b64 = base64.b64encode(Path(plot_path).read_bytes()).decode("utf-8")
-            step_result = {
-                "success":           prev_item.get("success", True),
-                "verified":          prev_item.get("verified", prev_item.get("success", True)),
-                "verification_note": prev_item.get("verification_note", "复用已有结果"),
-                "stdout":            prev_item.get("output", ""),
-                "stderr":            prev_item.get("stderr", ""),
-                "code":              prev_item.get("code", ""),
-                "plot_code":         prev_item.get("plot_code", ""),
-                "plot_path":         plot_path,
-                "image_base64":      img_b64,
-                "plot_description":  prev_item.get("plot_description", ""),
-                "numerical_results": prev_item.get("numerical_results", {}),
-                "tool_calls":        0,
-                "messages":          [],
-            }
-            step_results.append(step_result)
-            if not step_result["verified"]:
+        # ── 按小问分步执行（含跨小问传递 + 求解自检 + 取消检查）─────────
+        for i, objective in enumerate(objectives):
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
                 needs_review = True
-            continue
+                _log("收到中止信号，终止后续小问求解")
+                break
 
-        _log(f"{step_label} {objective[:50]}")
+            sub_q_num  = i + 1
+            step_label = f"[小问 {sub_q_num}/{len(objectives)}]"
 
-        model = models[i] if i < len(models) else (models[-1] if models else {})
-        prior_context = _format_prior_context(objectives, step_results, session_id)
-        task_prompt = _build_task_prompt(
-            objective,
-            model,
-            context,
-            sub_q_num=sub_q_num,
-            prior_context=prior_context,
-            has_data=has_data,
-        )
-        step_result = _run_react_step(
-            agent, task_prompt, session_id, verbose, step_label, on_event=on_event
-        )
+            if target_set is not None and sub_q_num not in target_set and sub_q_num in prev_subs:
+                prev_item = prev_subs[sub_q_num]
+                _log(f"{step_label} 复用已有结果")
+                plot_path = prev_item.get("plot_path", "")
+                img_b64 = ""
+                if plot_path and Path(plot_path).exists():
+                    img_b64 = base64.b64encode(Path(plot_path).read_bytes()).decode("utf-8")
+                step_result = {
+                    "success":           prev_item.get("success", True),
+                    "verified":          prev_item.get("verified", prev_item.get("success", True)),
+                    "verification_note": prev_item.get("verification_note", "复用已有结果"),
+                    "stdout":            prev_item.get("output", ""),
+                    "stderr":            prev_item.get("stderr", ""),
+                    "code":              prev_item.get("code", ""),
+                    "plot_code":         prev_item.get("plot_code", ""),
+                    "plot_path":         plot_path,
+                    "image_base64":      img_b64,
+                    "plot_description":  prev_item.get("plot_description", ""),
+                    "numerical_results": prev_item.get("numerical_results", {}),
+                    "tool_calls":        0,
+                    "messages":          [],
+                }
+                step_results.append(step_result)
+                if not step_result["verified"]:
+                    needs_review = True
+                continue
 
-        # ── 求解自检与一次定向修正 ──────────────────────────────────
-        verified, verify_note = _verify_step_programmatic(step_result, has_data=has_data)
-        if not verified:
-            _log(f"  ⚠️  {step_label} 自检未通过：{verify_note}，尝试一次定向修正...")
-            fix_prompt = _build_verify_fix_prompt(
-                objective, verify_note, step_result.get("code", ""), step_result.get("stdout", "")
+            _log(f"{step_label} {objective[:50]}")
+
+            model = models[i] if i < len(models) else (models[-1] if models else {})
+            prior_context = _format_prior_context(objectives, step_results, session_id)
+            task_prompt = _build_task_prompt(
+                objective,
+                model,
+                context,
+                sub_q_num=sub_q_num,
+                prior_context=prior_context,
+                has_data=has_data,
             )
-            fixed_step = _run_react_step(
-                agent, fix_prompt, session_id, verbose, f"{step_label}[修正]", on_event=on_event
+            step_result = _run_react_step(
+                agent,
+                task_prompt,
+                session_id,
+                verbose,
+                step_label,
+                on_event=on_event,
+                cancel_event=cancel_event,
             )
-            # 保留未在修正步重复绘图时上一轮已成功的图表
-            if not fixed_step.get("image_base64") and step_result.get("image_base64"):
-                fixed_step["image_base64"] = step_result["image_base64"]
-                fixed_step["plot_path"] = step_result.get("plot_path", "")
-                fixed_step["plot_code"] = step_result.get("plot_code", "")
-                fixed_step["plot_description"] = step_result.get("plot_description", "")
-            fixed_step["tool_calls"] = step_result.get("tool_calls", 0) + fixed_step.get("tool_calls", 0)
-            step_result = fixed_step
+
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                needs_review = True
+                step_result["verified"] = False
+                step_result["verification_note"] = "用户已中止"
+                step_results.append(step_result)
+                break
+
+            # ── 求解自检与一次定向修正 ──────────────────────────────────
             verified, verify_note = _verify_step_programmatic(step_result, has_data=has_data)
+            if not verified:
+                _log(f"  ⚠️  {step_label} 自检未通过：{verify_note}，尝试一次定向修正...")
+                fix_prompt = _build_verify_fix_prompt(
+                    objective, verify_note, step_result.get("code", ""), step_result.get("stdout", "")
+                )
+                fixed_step = _run_react_step(
+                    agent,
+                    fix_prompt,
+                    session_id,
+                    verbose,
+                    f"{step_label}[修正]",
+                    on_event=on_event,
+                    cancel_event=cancel_event,
+                )
+                if not fixed_step.get("image_base64") and step_result.get("image_base64"):
+                    fixed_step["image_base64"] = step_result["image_base64"]
+                    fixed_step["plot_path"] = step_result.get("plot_path", "")
+                    fixed_step["plot_code"] = step_result.get("plot_code", "")
+                    fixed_step["plot_description"] = step_result.get("plot_description", "")
+                fixed_step["tool_calls"] = step_result.get("tool_calls", 0) + fixed_step.get("tool_calls", 0)
+                step_result = fixed_step
+                verified, verify_note = _verify_step_programmatic(step_result, has_data=has_data)
 
-        step_result["verified"] = verified
-        step_result["verification_note"] = verify_note
-        step_results.append(step_result)
+            step_result["verified"] = verified
+            step_result["verification_note"] = verify_note
+            step_results.append(step_result)
 
-        if not verified:
-            _log(f"  ⚠️  {step_label} 自检仍需人工复核：{verify_note}")
-            needs_review = True
+            if not verified:
+                _log(f"  ⚠️  {step_label} 自检仍需人工复核：{verify_note}")
+                needs_review = True
 
-    # ── 汇总数值结果与 sub_results（对齐前端展示契约）────────────────
-    all_numerical = {}
-    sub_results   = []
-    for i, (obj, step) in enumerate(zip(objectives, step_results), 1):
-        key = f"q{i}"
-        all_numerical[key] = {
-            "objective": obj[:60],
-            "result":    step.get("numerical_results", {}),
-            "stdout":    step.get("stdout", "")[:300],
-        }
-        full_code = step.get("code", "")
-        if step.get("plot_code"):
-            full_code = (
-                f"{full_code}\n\n# ── 绘图代码 ──\n{step['plot_code']}"
-                if full_code else step["plot_code"]
+        # ── 汇总数值结果与 sub_results（对齐前端展示契约）────────────────
+        all_numerical = {}
+        sub_results   = []
+        for i, (obj, step) in enumerate(zip(objectives, step_results), 1):
+            key = f"q{i}"
+            all_numerical[key] = {
+                "objective": obj[:60],
+                "result":    step.get("numerical_results", {}),
+                "stdout":    step.get("stdout", "")[:300],
+            }
+            full_code = step.get("code", "")
+            if step.get("plot_code"):
+                full_code = (
+                    f"{full_code}\n\n# ── 绘图代码 ──\n{step['plot_code']}"
+                    if full_code else step["plot_code"]
+                )
+            sub_results.append({
+                "sub_q":             i,
+                "objective":         obj,
+                "code":              full_code,
+                "output":            step.get("stdout", ""),
+                "stderr":            step.get("stderr", ""),
+                "success":           step.get("success", False),
+                "verified":          step.get("verified", step.get("success", False)),
+                "verification_note": step.get("verification_note", ""),
+                "plot_path":         step.get("plot_path", ""),
+                "plot_description":  step.get("plot_description", ""),
+                "numerical_results": step.get("numerical_results", {}),
+            })
+
+        # ── 收集所有小问的图表（已在 _run_react_step 从 TMP_DIR 磁盘读取）────
+        _log("汇总图表数据...")
+        plots     = [s["image_base64"] for s in step_results if s.get("image_base64")]
+        plot_desc = next((s["plot_description"] for s in reversed(step_results)
+                          if s.get("plot_description")), "")
+        image_b64 = plots[0] if plots else ""
+
+        if not plots and not cancelled:
+            _log("未发现磁盘图表，尝试重执行兜底...")
+            image_b64, plot_desc_fb = _get_real_image_b64(step_results, session_id)
+            if image_b64:
+                plots     = [image_b64]
+                plot_desc = plot_desc_fb or plot_desc
+
+        # ── 生成 numerical_analysis ───────────────────────────────────
+        if cancelled:
+            numerical_analysis = "（任务已被用户中止，仅保留已完成小问结果）"
+        else:
+            _log("生成数值分析...")
+            numerical_analysis = _generate_numerical_analysis(
+                objectives, step_results, modeler_output
             )
-        sub_results.append({
-            "sub_q":             i,
-            "objective":         obj,
-            "code":              full_code,
-            "output":            step.get("stdout", ""),
-            "stderr":            step.get("stderr", ""),
-            "success":           step.get("success", False),
-            "verified":          step.get("verified", step.get("success", False)),
-            "verification_note": step.get("verification_note", ""),
-            "plot_path":         step.get("plot_path", ""),
-            "plot_description":  step.get("plot_description", ""),
-            "numerical_results": step.get("numerical_results", {}),
-        })
-
-    # ── 收集所有小问的图表（已在 _run_react_step 从 TMP_DIR 磁盘读取）────
-    _log("汇总图表数据...")
-    plots     = [s["image_base64"] for s in step_results if s.get("image_base64")]
-    plot_desc = next((s["plot_description"] for s in reversed(step_results)
-                      if s.get("plot_description")), "")
-
-    # 兼容旧字段：image_base64 取第一张
-    image_b64 = plots[0] if plots else ""
-
-    # 兜底：若磁盘读取未命中且消息里有绘图代码，再回退重执行获取
-    if not plots:
-        _log("未发现磁盘图表，尝试重执行兜底...")
-        image_b64, plot_desc_fb = _get_real_image_b64(step_results, session_id)
-        if image_b64:
-            plots     = [image_b64]
-            plot_desc = plot_desc_fb or plot_desc
-
-    # ── 生成 numerical_analysis ───────────────────────────────────
-    _log("生成数值分析...")
-    numerical_analysis = _generate_numerical_analysis(
-        objectives, step_results, modeler_output
-    )
 
     # ── 收集临时文件列表 ──────────────────────────────────────────
     tmp_dir   = Path(config.TMP_DIR) / f"session_{session_id}"
@@ -788,6 +807,9 @@ def run_coder(
 
     elapsed_ms = int((time.time() - start) * 1000)
     _log(f"完成，总耗时 {elapsed_ms}ms，needs_review={needs_review}")
+
+    usage_dict = usage.to_dict()
+    tokens_used = usage_dict["total_tokens"] or (len(context) // 3)
 
     return {
         "agent": "Coder",
@@ -799,12 +821,14 @@ def run_coder(
             "plot_description":   plot_desc,
             "plots":              plots,
             "image_base64":       image_b64,
-            "code_summary":       f"共执行 {len(objectives)} 个小问，"
+            "code_summary":       f"共执行 {len(step_results)}/{len(objectives)} 个小问，"
                                   f"{sum(s['tool_calls'] for s in step_results)} 次工具调用",
             "tmp_files":          tmp_files,
             "needs_review":       needs_review,
+            "cancelled":          cancelled,
         },
-        "tokens_used": len(context) // 3,
+        "tokens_used": tokens_used,
+        "usage":       usage_dict,
         "elapsed_ms":  elapsed_ms,
         "session_id":  session_id,
     }

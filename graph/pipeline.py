@@ -23,6 +23,8 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import StateGraph, END
 from typing_extensions import TypedDict
 
+from utils.llm_factory import use_runtime_llm_config
+
 # ── 日志 ────────────────────────────────────────────────────────────────────
 logging.basicConfig(
     level=logging.INFO,
@@ -37,6 +39,9 @@ class GraphState(TypedDict, total=False):
     data_files: list  # 上传的附件数据路径列表
     data_context: str  # 自动探查生成的附件数据摘要（EDA）
     session_id: str  # 沙箱会话 ID（绑定 inputs/ 与中间文件）
+    execution_mode: str  # "auto" | "step_by_step"
+    status: str  # "idle" | "running" | "paused" | "cancelled" | "completed"
+    metrics: dict  # 各阶段及累计 Token 与耗时统计
     analyst_result: dict  # Analyst Agent 产出的赛题拆解与约束
     modeler_result: dict  # Modeler Agent 产出的数学模型推荐方案
     coder_result: dict  # Coder Agent 在沙箱跑通的代码与数值结果
@@ -65,6 +70,9 @@ def _ensure_dict(val) -> dict:
 _EVENT_CALLBACK: contextvars.ContextVar[Callable[[str], None] | None] = (
     contextvars.ContextVar("mathagent_event_cb", default=None)
 )
+_CANCEL_EVENT: contextvars.ContextVar[threading.Event | None] = (
+    contextvars.ContextVar("mathagent_cancel_event", default=None)
+)
 
 
 def _emit_event(msg: str) -> None:
@@ -74,6 +82,32 @@ def _emit_event(msg: str) -> None:
             cb(msg)
         except Exception:
             pass
+
+
+def _update_stage_metrics(state: dict, stage_key: str, result: dict | None) -> dict:
+    """汇总单个阶段的耗时与真实 Token 消耗到 state['metrics']"""
+    metrics = dict(state.get("metrics") or {})
+    stages = dict(metrics.get("stages") or {})
+    res = result if isinstance(result, dict) else {}
+    usage = res.get("usage") if isinstance(res.get("usage"), dict) else {}
+    stage_entry = {
+        "elapsed_ms":    int(res.get("elapsed_ms") or 0),
+        "tokens_used":   int(res.get("tokens_used") or 0),
+        "input_tokens":  int(usage.get("input_tokens") or 0),
+        "output_tokens": int(usage.get("output_tokens") or 0),
+        "total_tokens":  int(usage.get("total_tokens") or res.get("tokens_used") or 0),
+        "llm_calls":     int(usage.get("llm_calls") or 0),
+        "usage_source":  usage.get("usage_source") or "estimated",
+    }
+    stages[stage_key] = stage_entry
+
+    metrics["stages"] = stages
+    metrics["total_elapsed_ms"] = sum(s["elapsed_ms"] for s in stages.values())
+    metrics["total_tokens"] = sum(s["total_tokens"] for s in stages.values())
+    metrics["total_input_tokens"] = sum(s["input_tokens"] for s in stages.values())
+    metrics["total_output_tokens"] = sum(s["output_tokens"] for s in stages.values())
+    metrics["total_llm_calls"] = sum(s["llm_calls"] for s in stages.values())
+    return metrics
 
 
 def _safe_run(agent_name: str, fn, *args, **kwargs) -> tuple[Any, str | None]:
@@ -146,6 +180,7 @@ def analyst_node(state: GraphState) -> GraphState:
         "session_id":     session_id,
         "data_context":   data_context,
         "analyst_result": result or {},
+        "metrics":        _update_stage_metrics(state, "analyst", result),
         "current_stage":  "analyst_done",
         "error_log":      new_error_log,
         "needs_review":   state.get("needs_review", False) or (err is not None),
@@ -183,6 +218,7 @@ def modeler_node(state: GraphState) -> GraphState:
     return {
         **state,
         "modeler_result": result or {},
+        "metrics":        _update_stage_metrics(state, "modeler", result),
         "current_stage":  "modeler_done",
         "error_log":      new_error_log,
         "needs_review":   state.get("needs_review", False) or (err is not None),
@@ -219,6 +255,9 @@ def coder_node(state: GraphState) -> GraphState:
     cb = _EVENT_CALLBACK.get()
     if cb is not None:
         coder_kwargs["on_event"] = cb
+    cancel_ev = _CANCEL_EVENT.get()
+    if cancel_ev is not None:
+        coder_kwargs["cancel_event"] = cancel_ev
 
     result, err = _safe_run(
         "Coder",
@@ -232,11 +271,15 @@ def coder_node(state: GraphState) -> GraphState:
     if err:
         new_error_log.append({"stage": "coder", "error": err})
 
-    coder_needs_review = bool((result or {}).get("output", {}).get("needs_review"))
+    coder_out = (result or {}).get("output", {})
+    coder_needs_review = bool(coder_out.get("needs_review"))
+    cancelled = bool(coder_out.get("cancelled")) or (cancel_ev is not None and cancel_ev.is_set())
     return {
         **state,
         "coder_result":  result or {},
-        "current_stage": "coder_done",
+        "metrics":       _update_stage_metrics(state, "coder", result),
+        "current_stage": state.get("current_stage", "modeler_done") if cancelled else "coder_done",
+        "status":        "cancelled" if cancelled else state.get("status", "running"),
         "error_log":     new_error_log,
         "needs_review":  state.get("needs_review", False) or (err is not None) or coder_needs_review,
     }
@@ -283,7 +326,9 @@ def writer_node(state: GraphState) -> GraphState:
     return {
         **state,
         "writer_result": result or {},
+        "metrics":       _update_stage_metrics(state, "writer", result),
         "current_stage": "writer_done",
+        "status":        "completed",
         "error_log":     new_error_log,
         "needs_review":  state.get("needs_review", False) or (err is not None),
     }
@@ -363,17 +408,19 @@ def run_pipeline(
     problem_text: str,
     human_feedback: dict | None = None,
     data_files: list[str] | None = None,
+    llm_config: dict | None = None,
 ) -> GraphState:
     """
     对外暴露的单次运行接口。
 
     Args:
         problem_text:   赛题原文（字符串）
-        human_feedback: Phase 5 干预数据，当前传 None 即可
+        human_feedback: 干预数据（可选）
         data_files:     附件数据文件路径列表（可选）
+        llm_config:     运行时 LLM 配置覆盖（BYOK，可选）
 
     Returns:
-        最终 GraphState，包含四个 Agent 的结果及 error_log
+        最终 GraphState，包含四个 Agent 的结果、metrics 及 error_log
     """
     graph = build_graph()
 
@@ -382,6 +429,9 @@ def run_pipeline(
         "data_files":     list(data_files or []),
         "data_context":   "",
         "session_id":     str(uuid.uuid4())[:8],
+        "execution_mode": "auto",
+        "status":         "running",
+        "metrics":        {},
         "analyst_result": {},
         "modeler_result": {},
         "coder_result":   {},
@@ -393,7 +443,8 @@ def run_pipeline(
     }
 
     logger.info("🚀 Pipeline 启动，problem_text 长度=%d", len(problem_text))
-    final_state = graph.invoke(initial_state)
+    with use_runtime_llm_config(llm_config):
+        final_state = graph.invoke(initial_state)
     logger.info(
         "🏁 Pipeline 结束，needs_review=%s，error_log 条数=%d",
         final_state.get("needs_review"),
@@ -426,22 +477,29 @@ def run_pipeline_stream(
     human_feedback: dict | None = None,
     initial_state: dict | None = None,
     data_files: list[str] | None = None,
+    llm_config: dict | None = None,
+    execution_mode: str = "auto",
+    cancel_event: threading.Event | None = None,
 ):
     """
     流式运行接口：基于编译后的 LangGraph StateGraph + MemorySaver Checkpointer 执行，
-    每个节点完成后立即 yield 当前 GraphState。
+    支持 auto / step_by_step 分步门控、运行时 BYOK 配置与随时中止。
     """
+    eff_mode = execution_mode or (initial_state or {}).get("execution_mode") or "auto"
     if initial_state is not None:
         state = dict(initial_state)
         state["problem_text"]   = problem_text
         state["human_feedback"] = human_feedback or state.get("human_feedback") or {}
+        state["execution_mode"] = eff_mode
+        state["status"]         = "running"
         if data_files is not None:
             state["data_files"] = list(data_files)
             state["data_context"] = ""
         logger.info(
-            "🔄 Pipeline 图级断点续跑，当前阶段=%s → 入口=%s",
+            "🔄 Pipeline 图级断点续跑，当前阶段=%s → 入口=%s (mode=%s)",
             state.get("current_stage", "init"),
             _route_entry(state),
+            eff_mode,
         )
     else:
         state = {
@@ -449,6 +507,9 @@ def run_pipeline_stream(
             "data_files":     list(data_files or []),
             "data_context":   "",
             "session_id":     str(uuid.uuid4())[:8],
+            "execution_mode": eff_mode,
+            "status":         "running",
+            "metrics":        {},
             "analyst_result": {},
             "modeler_result": {},
             "coder_result":   {},
@@ -458,22 +519,47 @@ def run_pipeline_stream(
             "error_log":      [],
             "needs_review":   False,
         }
-        logger.info("🚀 Pipeline 图流式启动，problem_text 长度=%d", len(problem_text))
+        logger.info("🚀 Pipeline 图流式启动，problem_text 长度=%d (mode=%s)", len(problem_text), eff_mode)
+
+    if cancel_event is not None and cancel_event.is_set():
+        state["status"] = "cancelled"
+        yield dict(state)
+        return
 
     graph = build_graph(checkpointer=MemorySaver())
     thread_id = state.get("session_id") or str(uuid.uuid4())[:8]
     run_cfg = {"configurable": {"thread_id": f"{thread_id}_{uuid.uuid4().hex[:6]}"}}
 
-    for update in graph.stream(state, config=run_cfg, stream_mode="updates"):
-        if not isinstance(update, dict):
-            continue
-        for _node_name, node_state in update.items():
-            if isinstance(node_state, dict):
-                state = dict(node_state)
-                yield dict(state)
+    cancel_token = _CANCEL_EVENT.set(cancel_event)
+    try:
+        with use_runtime_llm_config(llm_config):
+            for update in graph.stream(state, config=run_cfg, stream_mode="updates"):
+                if not isinstance(update, dict):
+                    continue
+                for _node_name, node_state in update.items():
+                    if not isinstance(node_state, dict):
+                        continue
+                    state = dict(node_state)
+                    if cancel_event is not None and cancel_event.is_set():
+                        state["status"] = "cancelled"
+                        yield dict(state)
+                        return
+                    if state.get("current_stage") == "writer_done":
+                        state["status"] = "completed"
+                        yield dict(state)
+                    elif eff_mode == "step_by_step":
+                        state["status"] = "paused"
+                        yield dict(state)
+                        return
+                    else:
+                        state["status"] = "running"
+                        yield dict(state)
+    finally:
+        _CANCEL_EVENT.reset(cancel_token)
 
     logger.info(
-        "🏁 Pipeline 流式结束，needs_review=%s，error_log 条数=%d",
+        "🏁 Pipeline 流式结束，status=%s，needs_review=%s，error_log 条数=%d",
+        state.get("status"),
         state.get("needs_review"),
         len(state.get("error_log") or []),
     )
@@ -484,18 +570,25 @@ def run_pipeline_live(
     human_feedback: dict | None = None,
     initial_state: dict | None = None,
     data_files: list[str] | None = None,
+    llm_config: dict | None = None,
+    execution_mode: str = "auto",
+    cancel_event: threading.Event | None = None,
 ):
     """
-    带实时过程日志的流式运行接口，供 Web UI 实时展示 Coder 工具调用与各阶段进度。
+    带实时过程日志的流式运行接口，供 Web UI / FastAPI SSE 实时展示进度与控制状态。
 
     Yields:
-        ("log", msg, current_state)    # 节点内部实时日志行
-        ("state", "", new_state)       # 某个图节点完成后的完整 GraphState
+        ("log", msg, current_state)       # 节点内部实时日志行
+        ("state", "", new_state)          # 某个图节点完成后的完整 GraphState
+        ("paused", stage, new_state)      # step_by_step 模式下单步暂停
+        ("cancelled", msg, new_state)     # 用户中止
+        ("error", traceback_str, state)   # 异常
     """
     q: queue.Queue = queue.Queue()
     latest_state = dict(initial_state) if initial_state is not None else {
         "problem_text": problem_text,
         "current_stage": "init",
+        "status": "running",
         "needs_review": False,
     }
 
@@ -510,8 +603,17 @@ def run_pipeline_live(
                 human_feedback=human_feedback,
                 initial_state=initial_state,
                 data_files=data_files,
+                llm_config=llm_config,
+                execution_mode=execution_mode,
+                cancel_event=cancel_event,
             ):
-                q.put(("state", "", st))
+                status = st.get("status")
+                if status == "cancelled":
+                    q.put(("cancelled", "用户已中止执行", st))
+                elif status == "paused":
+                    q.put(("paused", st.get("current_stage", ""), st))
+                else:
+                    q.put(("state", "", st))
         except Exception:
             q.put(("error", traceback.format_exc(), None))
         finally:
@@ -525,9 +627,9 @@ def run_pipeline_live(
         kind, payload, st = q.get()
         if kind == "done":
             break
-        if kind == "state":
+        if kind in ("state", "paused", "cancelled"):
             latest_state = st
-            yield ("state", "", latest_state)
+            yield (kind, payload, latest_state)
         elif kind == "log":
             yield ("log", payload, latest_state)
         elif kind == "error":

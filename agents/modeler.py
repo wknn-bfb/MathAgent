@@ -22,10 +22,10 @@ sys.path.insert(0, str(ROOT))
 
 import config
 from rag.retriever import hybrid_retrieve, COLLECTION_PAPERS
+from utils.llm_factory import create_chat_model, track_usage, use_runtime_llm_config
 
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
-from langchain_openai import ChatOpenAI
 
 
 # ── Prompt ───────────────────────────────────────────────────────────────────
@@ -71,13 +71,8 @@ MODELER_HUMAN = """赛题分析结果：
 
 # ── LLM 初始化 ────────────────────────────────────────────────────────────────
 
-def _get_llm() -> ChatOpenAI:
-    return ChatOpenAI(
-        model=config.MODELER_MODEL,
-        api_key=config.DEEPSEEK_API_KEY,
-        base_url=config.DEEPSEEK_BASE_URL,
-        temperature=0.3,
-    )
+def _get_llm(llm_config: dict | None = None):
+    return create_chat_model("modeler", runtime_cfg=llm_config)
 
 
 # ── RAG 检索 ──────────────────────────────────────────────────────────────────
@@ -227,6 +222,7 @@ def run_modeler(
     verbose: bool = True,
     feedback_note: str = "",
     on_event=None,
+    llm_config: dict | None = None,
 ) -> dict:
     """
     运行 Modeler Agent。
@@ -269,61 +265,65 @@ def run_modeler(
 
     analyst_output = analyst_result.get("output", {})
 
-    # ── Step 1：构建检索查询 ───────────────────────────────────────
-    _log("Step 1：构建 Hybrid Search 查询...")
-    queries = _build_search_queries(analyst_output)
-    _log(f"  查询词（{len(queries)} 个）：{queries[:3]}")
+    with use_runtime_llm_config(llm_config), track_usage() as usage:
+        # ── Step 1：构建检索查询 ───────────────────────────────────────
+        _log("Step 1：构建 Hybrid Search 查询...")
+        queries = _build_search_queries(analyst_output)
+        _log(f"  查询词（{len(queries)} 个）：{queries[:3]}")
 
-    # ── Step 2：Hybrid Search RAG ─────────────────────────────────
-    _log("Step 2：Hybrid Search RAG 检索（论文库）...")
-    try:
-        rag_hits    = _run_hybrid_search(queries)
-        rag_sources = _extract_rag_sources(rag_hits)
-        _log(f"  命中 {len(rag_hits)} 个片段，来源：{rag_sources[:5]}")
-    except Exception as e:
-        _log(f"  RAG 检索失败（{e}），降级为无 RAG 模式")
-        rag_hits    = []
-        rag_sources = []
+        # ── Step 2：Hybrid Search RAG ─────────────────────────────────
+        _log("Step 2：Hybrid Search RAG 检索（论文库）...")
+        try:
+            rag_hits    = _run_hybrid_search(queries)
+            rag_sources = _extract_rag_sources(rag_hits)
+            _log(f"  命中 {len(rag_hits)} 个片段，来源：{rag_sources[:5]}")
+        except Exception as e:
+            _log(f"  RAG 检索失败（{e}），降级为无 RAG 模式")
+            rag_hits    = []
+            rag_sources = []
 
-    rag_context = _build_rag_context(rag_hits)
+        rag_context = _build_rag_context(rag_hits)
 
-    # ── Step 3：LLM 建模推荐 ──────────────────────────────────────
-    _log("Step 3：LLM 建模推荐中...")
-    chain = _build_modeler_chain()
+        # ── Step 3：LLM 建模推荐 ──────────────────────────────────────
+        _log("Step 3：LLM 建模推荐中...")
+        chain = _build_modeler_chain()
 
-    feedback_block = (
-        f"\n【人工补充指导（请优先采纳）】\n{feedback_note}\n"
-        if feedback_note else ""
-    )
+        feedback_block = (
+            f"\n【人工补充指导（请优先采纳）】\n{feedback_note}\n"
+            if feedback_note else ""
+        )
 
-    try:
-        raw = chain.invoke({
-            "background":     analyst_output.get("background", ""),
-            "constraints":    "\n".join(
-                f"- {c}" for c in analyst_output.get("constraints", [])
-            ),
-            "objectives":     "\n".join(
-                f"{i+1}. {o}"
-                for i, o in enumerate(analyst_output.get("objectives", []))
-            ),
-            "feedback_block": feedback_block,
-            "rag_context":    rag_context,
-        })
-        parsed = _parse_json_output(raw)
-        output = _validate_and_fill(parsed, rag_sources)
-    except Exception as e:
-        _log(f"  LLM 调用失败：{e}")
-        output = _validate_and_fill({}, rag_sources)
-        output["_llm_error"] = str(e)
+        try:
+            raw = chain.invoke({
+                "background":     analyst_output.get("background", ""),
+                "constraints":    "\n".join(
+                    f"- {c}" for c in analyst_output.get("constraints", [])
+                ),
+                "objectives":     "\n".join(
+                    f"{i+1}. {o}"
+                    for i, o in enumerate(analyst_output.get("objectives", []))
+                ),
+                "feedback_block": feedback_block,
+                "rag_context":    rag_context,
+            })
+            parsed = _parse_json_output(raw)
+            output = _validate_and_fill(parsed, rag_sources)
+        except Exception as e:
+            _log(f"  LLM 调用失败：{e}")
+            output = _validate_and_fill({}, rag_sources)
+            output["_llm_error"] = str(e)
 
     elapsed_ms    = int((time.time() - start) * 1000)
     tokens_approx = len(rag_context) // 3
+    usage_dict    = usage.to_dict()
+    tokens_used   = usage_dict["total_tokens"] or tokens_approx
     _log(f"  完成，耗时 {elapsed_ms}ms，推荐模型 {len(output['recommended_models'])} 个")
 
     return {
         "agent":       "Modeler",
         "stage":       "model_selection",
         "output":      output,
-        "tokens_used": tokens_approx,
+        "tokens_used": tokens_used,
+        "usage":       usage_dict,
         "elapsed_ms":  elapsed_ms,
     }
