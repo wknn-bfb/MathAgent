@@ -164,10 +164,79 @@ def _export_markdown(state: dict) -> str:
 # Pipeline 运行（流式更新 UI）
 # ═════════════════════════════════════════════════════════════════════════════
 
+def _extract_uploaded_paths(files) -> list[str]:
+    """兼容 Gradio File 组件传入的字符串路径或带 .name 属性的对象列表"""
+    if not files:
+        return []
+    if not isinstance(files, (list, tuple)):
+        files = [files]
+    paths: list[str] = []
+    for f in files:
+        if isinstance(f, str):
+            paths.append(f)
+        elif hasattr(f, "name"):
+            paths.append(f.name)
+    return [p for p in paths if p and Path(p).exists()]
+
+
+def handle_file_upload(files, problem_text: str, current_state: dict):
+    """处理上传的赛题 PDF 与数据附件（csv/xlsx/txt/json/mat）"""
+    if current_state is None:
+        current_state = {}
+
+    paths = _extract_uploaded_paths(files)
+    if not paths:
+        new_state = dict(current_state)
+        new_state["data_files"] = []
+        new_state["data_context"] = ""
+        return gr.update(), "未挂载数据附件", new_state
+
+    from utils.data_loader import build_data_context, extract_text_from_pdf
+    import uuid
+
+    pdf_texts: list[str] = []
+    data_paths: list[str] = []
+    for p in paths:
+        if Path(p).suffix.lower() == ".pdf":
+            try:
+                pdf_texts.append(extract_text_from_pdf(p))
+            except Exception as e:
+                pdf_texts.append(f"（PDF 解析失败 {Path(p).name}: {e}）")
+        else:
+            data_paths.append(p)
+
+    new_state = dict(current_state)
+    session_id = new_state.get("session_id") or str(uuid.uuid4())[:8]
+    new_state["session_id"] = session_id
+
+    if data_paths:
+        info = build_data_context(data_paths, session_id=session_id)
+        new_state["data_files"] = info.get("staged_files", [])
+        new_state["data_context"] = info.get("summary", "")
+        preview = f"已挂载 {len(info['filenames'])} 个数据附件：\n" + "\n".join(
+            f"- {name}" for name in info["filenames"]
+        )
+    else:
+        new_state["data_files"] = []
+        new_state["data_context"] = ""
+        preview = "仅上传赛题 PDF，未挂载数据附件"
+
+    updated_problem = gr.update()
+    if pdf_texts:
+        extracted = "\n\n".join(pdf_texts)
+        if not (problem_text or "").strip() or problem_text.strip() == DEMO_PROBLEM.strip():
+            updated_problem = gr.update(value=extracted)
+        else:
+            updated_problem = gr.update(value=f"{problem_text.rstrip()}\n\n{extracted}")
+
+    return updated_problem, preview, new_state
+
+
 def run_and_update(
     problem_text: str,
     current_state: dict,
     initial_state: dict | None = None,
+    uploaded_files=None,
 ) -> Generator:
     if current_state is None:
         current_state = {}
@@ -187,8 +256,39 @@ def run_and_update(
         current_state,
     )
 
+    data_files = list(current_state.get("data_files") or [])
+    if initial_state is None and uploaded_files:
+        extra_data = [
+            p for p in _extract_uploaded_paths(uploaded_files)
+            if Path(p).suffix.lower() != ".pdf"
+        ]
+        if extra_data:
+            data_files = extra_data
+
+    # 若此前已经预解析过 data_context 且有 session_id，则作为新建初始状态透传给流式管线
+    eff_initial = initial_state
+    if eff_initial is None and (data_files or current_state.get("data_context")):
+        eff_initial = {
+            "problem_text":   problem_text,
+            "data_files":     data_files,
+            "data_context":   current_state.get("data_context", ""),
+            "session_id":     current_state.get("session_id", ""),
+            "analyst_result": {},
+            "modeler_result": {},
+            "coder_result":   {},
+            "writer_result":  {},
+            "human_feedback": {},
+            "current_stage":  "init",
+            "error_log":      [],
+            "needs_review":   False,
+        }
+
     try:
-        stream = run_pipeline_stream(problem_text, initial_state=initial_state)
+        stream = run_pipeline_stream(
+            problem_text,
+            initial_state=eff_initial,
+            data_files=data_files if eff_initial is None else None,
+        )
     except Exception:
         err = traceback.format_exc()
         yield (
@@ -284,8 +384,15 @@ def _build_code_markdown(sub_list: list[dict]) -> str:
         q = item.get("sub_q", "?")
         code = item.get("code", "")
         out  = item.get("output", "") or item.get("stderr", "")
+        verified = item.get("verified")
+        note = item.get("verification_note", "")
+        badge = ""
+        if verified is True:
+            badge = f" <span style='color:#188038;font-size:12px;'>[✅ 已校验: {note or '通过'}]</span>"
+        elif verified is False:
+            badge = f" <span style='color:#d93025;font-size:12px;'>[⚠️ 需复核: {note or '未通过'}]</span>"
         parts.append(
-            f"<div class='code-card'><h3>Question {q}</h3>\n"
+            f"<div class='code-card'><h3>Question {q}{badge}</h3>\n"
             f"```python\n{code}\n```\n"
             f"<p class='output-title'>控制台输出：</p>\n"
             f"<code>{out}</code></div>"
@@ -708,9 +815,20 @@ def build_app() -> gr.Blocks:
             with gr.Column(scale=1, elem_classes=["sidebar-panel"]):
                 problem_input = gr.Textbox(
                     label="Problem Text Input",
-                    placeholder="粘贴赛题完整文本描述...",
-                    lines=14,
+                    placeholder="粘贴赛题完整文本描述，或下方上传赛题 PDF...",
+                    lines=12,
                     value=DEMO_PROBLEM,
+                )
+                file_upload = gr.File(
+                    label="Problem PDF & Data Attachments (.pdf/.csv/.xlsx/.txt/.json/.mat)",
+                    file_count="multiple",
+                    file_types=[".pdf", ".csv", ".xlsx", ".xls", ".txt", ".json", ".mat"],
+                )
+                data_preview = gr.Textbox(
+                    label="Mounted Data Summary",
+                    value="未挂载数据附件",
+                    lines=3,
+                    interactive=False,
                 )
                 btn_run = gr.Button("Execute Pipeline", variant="primary", elem_classes=["btn-primary"])
 
@@ -795,9 +913,15 @@ def build_app() -> gr.Blocks:
         ]
 
         # ── 事件绑定 ────────────────────────────────────────────────────────
+        file_upload.change(
+            fn=handle_file_upload,
+            inputs=[file_upload, problem_input, app_state],
+            outputs=[problem_input, data_preview, app_state],
+        )
+
         btn_run.click(
             fn=run_and_update,
-            inputs=[problem_input, app_state],
+            inputs=[problem_input, app_state, gr.State(None), file_upload],
             outputs=_outputs,
         )
 

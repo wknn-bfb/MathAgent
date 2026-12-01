@@ -44,9 +44,11 @@ import os as _os
 import socket as _socket
 from pathlib import Path as _Path
 
-# 受控目录：代码只允许写入此路径
+# 受控目录：代码只允许写入此路径；附件数据位于 DATA_DIR
 TMP_DIR = r"{tmp_dir}"
+DATA_DIR = _os.path.join(TMP_DIR, "inputs")
 _os.makedirs(TMP_DIR, exist_ok=True)
+DATA_FILES = sorted(_os.listdir(DATA_DIR)) if _os.path.isdir(DATA_DIR) else []
 _os.environ.setdefault("MPLCONFIGDIR", _os.path.join(TMP_DIR, ".mplconfig"))
 _os.makedirs(_os.environ["MPLCONFIGDIR"], exist_ok=True)
 

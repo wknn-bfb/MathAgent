@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import traceback
+import uuid
 from typing import Any
 
 from langgraph.graph import StateGraph, END
@@ -27,8 +28,11 @@ logger = logging.getLogger("MathAgent.pipeline")
 
 
 # ── State 定义 ───────────────────────────────────────────────────────────────
-class GraphState(TypedDict):
+class GraphState(TypedDict, total=False):
     problem_text: str  # 用户提交的原始赛题文本
+    data_files: list  # 上传的附件数据路径列表
+    data_context: str  # 自动探查生成的附件数据摘要（EDA）
+    session_id: str  # 沙箱会话 ID（绑定 inputs/ 与中间文件）
     analyst_result: dict  # Analyst Agent 产出的赛题拆解与约束
     modeler_result: dict  # Modeler Agent 产出的数学模型推荐方案
     coder_result: dict  # Coder Agent 在沙箱跑通的代码与数值结果
@@ -71,6 +75,21 @@ def _safe_run(agent_name: str, fn, *args, **kwargs) -> tuple[Any, str | None]:
 
 # ── 节点函数 ─────────────────────────────────────────────────────────────────
 
+def _prepare_data_context(state: GraphState) -> tuple[str, str]:
+    """若存在 data_files 但尚未生成 data_context，则暂存到 session inputs/ 并提取摘要"""
+    session_id = state.get("session_id") or str(uuid.uuid4())[:8]
+    data_context = state.get("data_context") or ""
+    data_files = state.get("data_files") or []
+    if data_files and not data_context:
+        try:
+            from utils.data_loader import build_data_context
+            info = build_data_context(data_files, session_id=session_id)
+            data_context = info.get("summary", "")
+        except Exception as e:
+            logger.warning("附件数据探查失败（已降级继续）：%s", e)
+    return session_id, data_context
+
+
 def analyst_node(state: GraphState) -> GraphState:
     """Phase 1 节点：题目分析，Multi-Query RAG（赛题库）"""
     logger.info("▶ analyst_node 开始")
@@ -78,7 +97,11 @@ def analyst_node(state: GraphState) -> GraphState:
     # 延迟导入，避免启动时依赖未就绪
     from agents.analyst import run_analyst  # type: ignore
 
-    result, err = _safe_run("Analyst", run_analyst, state["problem_text"])
+    session_id, data_context = _prepare_data_context(state)
+    if data_context:
+        result, err = _safe_run("Analyst", run_analyst, state["problem_text"], data_context=data_context)
+    else:
+        result, err = _safe_run("Analyst", run_analyst, state["problem_text"])
 
     # 防御：run_analyst 若异常降级返回 str，统一包成标准 dict
     if isinstance(result, str):
@@ -90,6 +113,8 @@ def analyst_node(state: GraphState) -> GraphState:
 
     return {
         **state,
+        "session_id":     session_id,
+        "data_context":   data_context,
         "analyst_result": result or {},
         "current_stage":  "analyst_done",
         "error_log":      new_error_log,
@@ -133,35 +158,40 @@ def coder_node(state: GraphState) -> GraphState:
     modeler_result = _ensure_dict(state.get("modeler_result"))
     feedback       = state.get("human_feedback") or {}
     rerun_targets  = feedback.get("rerun_sub_questions")
+    data_files     = state.get("data_files") or []
+    data_context   = state.get("data_context") or ""
+    session_id     = state.get("session_id") or None
 
+    coder_kwargs: dict[str, Any] = {}
     if rerun_targets:
-        existing_coder = _ensure_dict(state.get("coder_result"))
-        result, err = _safe_run(
-            "Coder",
-            run_coder,
-            analyst_result,
-            modeler_result,
-            target_sub_questions=rerun_targets,
-            existing_coder_result=existing_coder,
-        )
-    else:
-        result, err = _safe_run(
-            "Coder",
-            run_coder,
-            analyst_result,
-            modeler_result,
-        )
+        coder_kwargs["target_sub_questions"] = rerun_targets
+        coder_kwargs["existing_coder_result"] = _ensure_dict(state.get("coder_result"))
+    if session_id:
+        coder_kwargs["session_id"] = session_id
+    if data_files:
+        coder_kwargs["data_files"] = data_files
+    if data_context:
+        coder_kwargs["data_context"] = data_context
+
+    result, err = _safe_run(
+        "Coder",
+        run_coder,
+        analyst_result,
+        modeler_result,
+        **coder_kwargs,
+    )
 
     new_error_log = list(state.get("error_log") or [])
     if err:
         new_error_log.append({"stage": "coder", "error": err})
 
+    coder_needs_review = bool((result or {}).get("output", {}).get("needs_review"))
     return {
         **state,
         "coder_result":  result or {},
         "current_stage": "coder_done",
         "error_log":     new_error_log,
-        "needs_review":  state.get("needs_review", False) or (err is not None),
+        "needs_review":  state.get("needs_review", False) or (err is not None) or coder_needs_review,
     }
 
 
@@ -263,13 +293,18 @@ def build_graph() -> StateGraph:
 
 
 # ── 便捷入口 ──────────────────────────────────────────────────────────────────
-def run_pipeline(problem_text: str, human_feedback: dict | None = None) -> GraphState:
+def run_pipeline(
+    problem_text: str,
+    human_feedback: dict | None = None,
+    data_files: list[str] | None = None,
+) -> GraphState:
     """
     对外暴露的单次运行接口。
 
     Args:
         problem_text:   赛题原文（字符串）
         human_feedback: Phase 5 干预数据，当前传 None 即可
+        data_files:     附件数据文件路径列表（可选）
 
     Returns:
         最终 GraphState，包含四个 Agent 的结果及 error_log
@@ -278,6 +313,9 @@ def run_pipeline(problem_text: str, human_feedback: dict | None = None) -> Graph
 
     initial_state: GraphState = {
         "problem_text":   problem_text,
+        "data_files":     list(data_files or []),
+        "data_context":   "",
+        "session_id":     str(uuid.uuid4())[:8],
         "analyst_result": {},
         "modeler_result": {},
         "coder_result":   {},
@@ -321,6 +359,7 @@ def run_pipeline_stream(
     problem_text: str,
     human_feedback: dict | None = None,
     initial_state: dict | None = None,
+    data_files: list[str] | None = None,
 ):
     """
     流式运行接口：每个节点完成后立即 yield 当前 GraphState。
@@ -331,6 +370,7 @@ def run_pipeline_stream(
         human_feedback: Phase 5 干预数据，当前传 None 即可
         initial_state:  干预后传入已有 state，系统根据 current_stage 跳过已完成节点
                         从下一个节点继续执行，实现断点续跑
+        data_files:     附件数据文件路径列表（可选）
 
     Yields:
         GraphState（每个节点完成后各一次）
@@ -340,6 +380,9 @@ def run_pipeline_stream(
         state = dict(initial_state)
         state["problem_text"]   = problem_text
         state["human_feedback"] = human_feedback or state.get("human_feedback") or {}
+        if data_files is not None:
+            state["data_files"] = list(data_files)
+            state["data_context"] = ""
         resume_from = _STAGE_RESUME_INDEX.get(state.get("current_stage", "init"), 0)
         logger.info(
             "🔄 Pipeline 断点续跑，跳过前 %d 个节点，从 %s 开始",
@@ -350,6 +393,9 @@ def run_pipeline_stream(
         # 全新运行
         state = {
             "problem_text":   problem_text,
+            "data_files":     list(data_files or []),
+            "data_context":   "",
+            "session_id":     str(uuid.uuid4())[:8],
             "analyst_result": {},
             "modeler_result": {},
             "coder_result":   {},

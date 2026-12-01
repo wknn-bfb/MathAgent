@@ -189,13 +189,18 @@ def _build_analyst_chain() -> object:
 
 # ── 主入口 ────────────────────────────────────────────────────────────────────
 
-def run_analyst(problem_text: str, verbose: bool = True) -> dict:
+def run_analyst(
+    problem_text: str,
+    verbose: bool = True,
+    data_context: str = "",
+) -> dict:
     """
     运行 Analyst Agent，返回标准化输出 JSON。
 
     参数：
         problem_text: 赛题文本（PDF 预处理后的纯文本）
         verbose:      是否打印中间步骤日志
+        data_context: 可选的附件数据探查摘要（EDA）
 
     返回：
         {
@@ -219,6 +224,11 @@ def run_analyst(problem_text: str, verbose: bool = True) -> dict:
     # ── Step 1：快速拆解小问，获取 RAG 查询列表 ──────────────────────
     _log("Step 1：拆解小问目标...")
     decompose_chain = _build_decompose_chain()
+
+    enriched_problem = (
+        f"{problem_text}\n\n【附件数据结构摘要】\n{data_context}"
+        if data_context else problem_text
+    )
 
     try:
         decompose_raw = decompose_chain.invoke({"problem_text": problem_text[:2000]})
@@ -249,7 +259,7 @@ def run_analyst(problem_text: str, verbose: bool = True) -> dict:
 
     try:
         analyst_raw = analyst_chain.invoke({
-            "problem_text": problem_text,
+            "problem_text": enriched_problem,
             "rag_context":  rag_context,
         })
         parsed  = _parse_json_output(analyst_raw)

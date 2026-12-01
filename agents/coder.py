@@ -89,10 +89,11 @@ CODER_SYSTEM = """你是一位数学建模竞赛的代码实现专家，擅长�
 工作原则：
 1. 每次只实现当前小问的代码，不要一次性写完所有小问
 2. 执行代码后仔细检查 stdout 和 stderr，有错误必须修正后重试
-3. 数值结果必须有实际意义，不能只打印变量名
-4. 生成图表时，图表必须有标题、坐标轴标签，中文标签需设置字体
-5. 代码中可用 numpy、scipy、pandas、matplotlib，不要使用网络请求
-6. 计算完成后，明确输出最终数值结果和结论
+3. 数值结果必须有实际意义，不能只打印变量名；若提供了附件数据，必须从 DATA_DIR 读取真实数据，禁止编造假数据
+4. 若后续小问可能依赖当前小问的参数或中间矩阵，请将关键结果保存至 TMP_DIR（如 q1_result.json 或 .csv）
+5. 代码中必须打印约束检验或残差自检（以 "[校验]" 开头），确保无 NaN/inf 且满足题目约束
+6. 生成图表时，图表必须有标题、坐标轴标签，不需要手动折腾字体路径（环境已预置中文字体）
+7. 代码中可用 numpy、scipy、pandas、matplotlib、pulp、sympy、sklearn，不要使用网络请求
 
 当前任务的建模背景：
 {context}"""
@@ -111,8 +112,12 @@ def _get_llm() -> ChatOpenAI:
 
 # ── 上下文构建 ────────────────────────────────────────────────────────────────
 
-def _build_context(analyst_output: dict, modeler_output: dict) -> str:
-    """将 Analyst + Modeler 输出压缩为 Coder 的背景上下文"""
+def _build_context(
+    analyst_output: dict,
+    modeler_output: dict,
+    data_context: str = "",
+) -> str:
+    """将 Analyst + Modeler + 附件数据摘要压缩为 Coder 的背景上下文"""
     background   = analyst_output.get("background", "")
     constraints  = analyst_output.get("constraints", [])
     assumptions  = modeler_output.get("assumptions", [])
@@ -127,7 +132,7 @@ def _build_context(analyst_output: dict, modeler_output: dict) -> str:
     constraint_str = "\n".join(f"  - {c}" for c in constraints[:5])
     assumption_str = "\n".join(f"  - {a}" for a in assumptions[:5])
 
-    return f"""题目背景：{background}
+    ctx = f"""题目背景：{background}
 
 约束条件：
 {constraint_str}
@@ -139,23 +144,127 @@ def _build_context(analyst_output: dict, modeler_output: dict) -> str:
 {model_summary}
 
 整体求解思路：{framework}"""
+    if data_context:
+        ctx += f"\n\n附件数据（已挂载至环境变量 DATA_DIR，文件名列表为 DATA_FILES）：\n{data_context}"
+    return ctx
 
 
-def _build_task_prompt(objective: str, model: dict, context: str) -> str:
-    """为单个小问构建任务 Prompt"""
-    return f"""请为以下小问实现 Python 代码并执行验证：
+def _format_prior_context(
+    objectives: list[str],
+    step_results: list[dict],
+    session_id: str,
+) -> str:
+    """汇总已完成的前置小问结论及 TMP_DIR 中产生的中间数据文件，供后续小问衔接"""
+    if not step_results:
+        return ""
+
+    parts = []
+    for idx, step in enumerate(step_results, 1):
+        obj = objectives[idx - 1][:50] if idx - 1 < len(objectives) else f"小问{idx}"
+        stdout = (step.get("stdout") or "").strip()[:240]
+        num_res = step.get("numerical_results") or {}
+        parts.append(
+            f"- 小问{idx}（{obj}）：\n"
+            f"  输出摘要：{stdout or '（无输出）'}\n"
+            f"  结构化结论：{json.dumps(num_res, ensure_ascii=False)[:180]}"
+        )
+
+    tmp_dir = Path(config.TMP_DIR) / f"session_{session_id}"
+    if tmp_dir.exists():
+        artifacts = [
+            p.name for p in sorted(tmp_dir.iterdir())
+            if p.is_file() and not p.name.startswith("plot_")
+        ]
+        if artifacts:
+            parts.append(f"- TMP_DIR 现有中间文件：{artifacts}")
+
+    return "\n".join(parts)
+
+
+def _build_task_prompt(
+    objective: str,
+    model: dict,
+    context: str,
+    sub_q_num: int = 1,
+    prior_context: str = "",
+    has_data: bool = False,
+) -> str:
+    """为单个小问构建任务 Prompt（含跨小问衔接与自检要求）"""
+    prior_block = (
+        f"\n【前置小问计算结果与中间文件（位于 TMP_DIR）】\n{prior_context}\n"
+        if prior_context else ""
+    )
+    data_note = (
+        "\n- 本题包含附件数据，请直接通过 os.path.join(DATA_DIR, filename) 读取真实数据，切勿编造模拟数组。"
+        if has_data else ""
+    )
+    return f"""请为以下第 {sub_q_num} 小问实现 Python 代码并执行验证：
 
 【当前小问】{objective}
 
 【使用模型】{model.get('name', '适当选择')}
 【模型说明】{model.get('reason', '')[:150]}
-
+{prior_block}
 请按以下步骤进行：
-1. 编写实现代码并用 python_executor 执行
-2. 检查执行结果，如有错误则修正后重试
+1. 编写实现代码并用 python_executor 执行：{data_note}
+   - 在代码中打印约束检验或数值合理性自检（格式：`[校验] ...`）
+   - 若后续小问可能用到本问结果，请将关键数值/参数写入 `os.path.join(TMP_DIR, "q{sub_q_num}_result.json")`
+2. 检查执行结果，如有错误、NaN/inf 或约束不满足，则修正后重试
 3. 执行成功后，用 plot_generator 生成结果可视化图表
 4. 最终以 JSON 格式输出结论：
    {{"result_summary": "用一句话描述数值结论", "key_values": {{"指标名": 数值}}}}"""
+
+
+def _verify_step_programmatic(step_result: dict, has_data: bool = False) -> tuple[bool, str]:
+    """
+    对单个小问的求解结果做程序化合理性校验（Critic）：
+      1. 必须成功产出 stdout 或结构化数值结论
+      2. stdout / 结论中不得出现 NaN / Inf / Traceback
+      3. stdout 中应包含至少一个有效数值
+      4. 若提供数据附件，检查代码是否实际访问了 DATA_DIR / DATA_FILES / 文件读取 API
+    """
+    stdout = (step_result.get("stdout") or "").strip()
+    stderr = (step_result.get("stderr") or "").strip()
+    code   = (step_result.get("code") or "")
+    num_res = step_result.get("numerical_results") or {}
+
+    if not step_result.get("success"):
+        return False, f"代码执行未成功：{stderr[:160] or '无有效 stdout 输出'}"
+
+    if not stdout and not num_res:
+        return False, "未产生控制台输出或结构化数值结果"
+
+    combined = f"{stdout}\n{json.dumps(num_res, ensure_ascii=False)}"
+    if re.search(r"\b(nan|inf|-inf|traceback)\b", combined, re.IGNORECASE):
+        return False, "输出包含 NaN / Inf 或异常堆栈，需检查数值稳定性"
+
+    if not re.search(r"\d", combined):
+        return False, "输出中未包含任何具体数值"
+
+    if has_data and code:
+        used_io = any(
+            kw in code
+            for kw in ("DATA_DIR", "DATA_FILES", "TMP_DIR", "read_csv", "read_excel", "loadmat", "open(")
+        )
+        if not used_io:
+            return False, "题目附带了真实数据文件，但代码中未读取 DATA_DIR/DATA_FILES 中的数据"
+
+    return True, "通过数值与约束基本校验"
+
+
+def _build_verify_fix_prompt(objective: str, reason: str, prev_code: str, prev_stdout: str) -> str:
+    """构建自检失败后的针对性修复 Prompt"""
+    return f"""上一轮求解未能通过自检，请针对以下问题修正代码并重新执行验证：
+
+【当前小问】{objective}
+【自检未通过原因】{reason}
+【上一轮代码片段】
+```python
+{prev_code[:1200]}
+```
+【上一轮输出】{prev_stdout[:400]}
+
+请务必修复上述问题，使用 python_executor 重新运行并打印 `[校验]` 结果，然后输出最终 JSON 结论。"""
 
 
 # ── 结果提取 ──────────────────────────────────────────────────────────────────
@@ -401,6 +510,9 @@ def run_coder(
     verbose: bool = True,
     target_sub_questions: list[int] | None = None,
     existing_coder_result: dict | None = None,
+    session_id: str | None = None,
+    data_files: list[str] | None = None,
+    data_context: str = "",
 ) -> dict:
     """
     运行 Coder Agent。
@@ -411,16 +523,21 @@ def run_coder(
         verbose:               是否打印中间步骤日志
         target_sub_questions:  指定重算的小问编号列表（1-based）；为 None 时全量运行
         existing_coder_result: 局部重算时传入的已有 Coder 结果，未选中的小问将直接复用
+        session_id:            外部已暂存附件的会话 ID（可选）
+        data_files:            附件文件路径列表（可选，将自动暂存至 session inputs/）
+        data_context:          附件数据结构摘要（可选）
 
     返回：
         {
             "agent": "Coder",
             "stage": "code_execution",
             "output": {
+                "sub_results":        list,   # 各小问代码、输出与校验状态
                 "numerical_results":  dict,   # 各小问数值结论
                 "numerical_analysis": str,    # 数值逻辑关联分析
                 "plot_description":   str,    # 图表文字描述
-                "image_base64":       str,    # 图表 PNG base64
+                "plots":              list,   # 全部图表 PNG base64
+                "image_base64":       str,    # 首张图表 PNG base64
                 "code_summary":       str,    # 各步骤代码摘要
                 "tmp_files":          list,   # 临时文件路径列表
                 "needs_review":       bool,   # 是否需要人工检查
@@ -436,8 +553,21 @@ def run_coder(
         for item in prev_out.get("sub_results", [])
         if isinstance(item, dict) and item.get("sub_q") is not None
     }
-    session_id = (existing_coder_result or {}).get("session_id") or str(uuid.uuid4())[:8]
+    session_id = (
+        session_id
+        or (existing_coder_result or {}).get("session_id")
+        or str(uuid.uuid4())[:8]
+    )
     _log       = lambda msg: print(f"[Coder] {msg}") if verbose else None
+
+    if data_files:
+        from utils.data_loader import build_data_context
+        staged_info = build_data_context(data_files, session_id=session_id)
+        if not data_context:
+            data_context = staged_info.get("summary", "")
+
+    inputs_dir = Path(config.TMP_DIR) / f"session_{session_id}" / "inputs"
+    has_data = bool(data_files) or (inputs_dir.exists() and any(inputs_dir.iterdir()))
 
     analyst_output = analyst_result.get("output", {})
     modeler_output = modeler_result.get("output", {})
@@ -450,13 +580,13 @@ def run_coder(
          + (f"（仅重算：{sorted(target_set)}）" if target_set else ""))
 
     # ── 构建 ReAct Agent ──────────────────────────────────────────
-    context = _build_context(analyst_output, modeler_output)
+    context = _build_context(analyst_output, modeler_output, data_context=data_context)
     system_prompt = CODER_SYSTEM.format(context=context)
 
     llm   = _get_llm()
     agent = create_react_agent(llm, TOOLS, prompt=system_prompt)
 
-    # ── 按小问分步执行 ────────────────────────────────────────────
+    # ── 按小问分步执行（含跨小问传递 + 求解自检）─────────────────────
     step_results   = []
     needs_review   = False
 
@@ -473,6 +603,8 @@ def run_coder(
                 img_b64 = base64.b64encode(Path(plot_path).read_bytes()).decode("utf-8")
             step_result = {
                 "success":           prev_item.get("success", True),
+                "verified":          prev_item.get("verified", prev_item.get("success", True)),
+                "verification_note": prev_item.get("verification_note", "复用已有结果"),
                 "stdout":            prev_item.get("output", ""),
                 "stderr":            prev_item.get("stderr", ""),
                 "code":              prev_item.get("code", ""),
@@ -485,23 +617,52 @@ def run_coder(
                 "messages":          [],
             }
             step_results.append(step_result)
-            if not step_result["success"]:
+            if not step_result["verified"]:
                 needs_review = True
             continue
 
         _log(f"{step_label} {objective[:50]}")
 
-        # 找对应的推荐模型（按序号匹配，超出范围取最后一个）
         model = models[i] if i < len(models) else (models[-1] if models else {})
-
-        task_prompt = _build_task_prompt(objective, model, context)
+        prior_context = _format_prior_context(objectives, step_results, session_id)
+        task_prompt = _build_task_prompt(
+            objective,
+            model,
+            context,
+            sub_q_num=sub_q_num,
+            prior_context=prior_context,
+            has_data=has_data,
+        )
         step_result = _run_react_step(
             agent, task_prompt, session_id, verbose, step_label
         )
+
+        # ── 求解自检与一次定向修正 ──────────────────────────────────
+        verified, verify_note = _verify_step_programmatic(step_result, has_data=has_data)
+        if not verified:
+            _log(f"  ⚠️  {step_label} 自检未通过：{verify_note}，尝试一次定向修正...")
+            fix_prompt = _build_verify_fix_prompt(
+                objective, verify_note, step_result.get("code", ""), step_result.get("stdout", "")
+            )
+            fixed_step = _run_react_step(
+                agent, fix_prompt, session_id, verbose, f"{step_label}[修正]"
+            )
+            # 保留未在修正步重复绘图时上一轮已成功的图表
+            if not fixed_step.get("image_base64") and step_result.get("image_base64"):
+                fixed_step["image_base64"] = step_result["image_base64"]
+                fixed_step["plot_path"] = step_result.get("plot_path", "")
+                fixed_step["plot_code"] = step_result.get("plot_code", "")
+                fixed_step["plot_description"] = step_result.get("plot_description", "")
+            fixed_step["tool_calls"] = step_result.get("tool_calls", 0) + fixed_step.get("tool_calls", 0)
+            step_result = fixed_step
+            verified, verify_note = _verify_step_programmatic(step_result, has_data=has_data)
+
+        step_result["verified"] = verified
+        step_result["verification_note"] = verify_note
         step_results.append(step_result)
 
-        if not step_result["success"]:
-            _log(f"  ⚠️  {step_label} 执行结果可能不完整")
+        if not verified:
+            _log(f"  ⚠️  {step_label} 自检仍需人工复核：{verify_note}")
             needs_review = True
 
     # ── 汇总数值结果与 sub_results（对齐前端展示契约）────────────────
@@ -521,14 +682,16 @@ def run_coder(
                 if full_code else step["plot_code"]
             )
         sub_results.append({
-            "sub_q":            i,
-            "objective":        obj,
-            "code":             full_code,
-            "output":           step.get("stdout", ""),
-            "stderr":           step.get("stderr", ""),
-            "success":          step.get("success", False),
-            "plot_path":        step.get("plot_path", ""),
-            "plot_description": step.get("plot_description", ""),
+            "sub_q":             i,
+            "objective":         obj,
+            "code":              full_code,
+            "output":            step.get("stdout", ""),
+            "stderr":            step.get("stderr", ""),
+            "success":           step.get("success", False),
+            "verified":          step.get("verified", step.get("success", False)),
+            "verification_note": step.get("verification_note", ""),
+            "plot_path":         step.get("plot_path", ""),
+            "plot_description":  step.get("plot_description", ""),
             "numerical_results": step.get("numerical_results", {}),
         })
 
