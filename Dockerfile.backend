@@ -21,6 +21,7 @@ RUN pip install --no-cache-dir torch==2.11.0 --index-url https://download.pytorc
 COPY config.py mcp_server.py ./
 COPY agents/ ./agents/
 COPY api/ ./api/
+COPY frontend/src/data/demo_sessions.json ./api/demo_sessions.json
 COPY graph/ ./graph/
 COPY rag/ ./rag/
 COPY utils/ ./utils/

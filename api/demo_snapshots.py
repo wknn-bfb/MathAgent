@@ -11,13 +11,18 @@ from typing import Any
 
 from api.store import SessionStore
 
-_DEMO_FILE = Path(__file__).resolve().parent / "demo_sessions.json"
+_ROOT = Path(__file__).resolve().parent.parent
+_DEMO_CANDIDATES = (
+    Path(__file__).resolve().parent / "demo_sessions.json",
+    _ROOT / "frontend" / "src" / "data" / "demo_sessions.json",
+)
 
 
 def _load_raw_demos() -> list[dict[str, Any]]:
-    if not _DEMO_FILE.is_file():
-        return []
-    return json.loads(_DEMO_FILE.read_text(encoding="utf-8"))
+    for cand in _DEMO_CANDIDATES:
+        if cand.is_file():
+            return json.loads(cand.read_text(encoding="utf-8"))
+    return []
 
 
 def list_demos() -> list[dict[str, Any]]:
