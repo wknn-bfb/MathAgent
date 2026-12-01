@@ -6,7 +6,7 @@
 
 **Problem Decomposition → Hybrid RAG Modeling → Sandboxed Solving & Live Tuning → Dual-Pane KaTeX & LaTeX `booktabs` Export**
 
-[English](README_EN.md) · [简体中文](README.md)
+[English](README_EN.md) · [简体中文](README.md) · [🌐 Live Zero-Config Demo](https://wknn-bfb.github.io/MathAgent/)
 
 [![Python](https://img.shields.io/badge/Python-3.10+-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.135-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)

@@ -6,7 +6,7 @@
 
 **赛题理解 → 混合 RAG 建模 → 沙箱求解与调参 → 双栏 KaTeX 论文与 LaTeX 三线表一键交付**
 
-[简体中文](README.md) · [English (MCM/ICM Edition)](README_EN.md)
+[简体中文](README.md) · [English (MCM/ICM Edition)](README_EN.md) · [🌐 在线零配置 Demo 预览](https://wknn-bfb.github.io/MathAgent/)
 
 [![Python](https://img.shields.io/badge/Python-3.10+-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.135-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)

@@ -38,7 +38,9 @@ jobs:
         env:
           NEXT_PUBLIC_STATIC_DEMO: "true"
           NEXT_PUBLIC_BASE_PATH: "/${{ github.event.repository.name }}"
-        run: npm run build
+        run: |
+          npm run build
+          touch out/.nojekyll
       - uses: actions/upload-pages-artifact@v3
         with:
           path: frontend/out
@@ -52,3 +54,5 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@v4
+      - name: Print Pages URL
+        run: echo "Live Demo URL => ${{ steps.deployment.outputs.page_url }}" >> "$GITHUB_STEP_SUMMARY"
