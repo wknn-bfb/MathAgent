@@ -62,7 +62,7 @@ MODELER_HUMAN = """赛题分析结果：
 背景：{background}
 约束条件：{constraints}
 求解目标：{objectives}
-
+{feedback_block}
 参考论文方法（RAG 检索结果，相似度由高到低）：
 {rag_context}
 
@@ -222,13 +222,20 @@ def _build_modeler_chain():
 
 # ── 主入口 ────────────────────────────────────────────────────────────────────
 
-def run_modeler(analyst_result: dict, verbose: bool = True) -> dict:
+def run_modeler(
+    analyst_result: dict,
+    verbose: bool = True,
+    feedback_note: str = "",
+    on_event=None,
+) -> dict:
     """
     运行 Modeler Agent。
 
     参数：
         analyst_result: run_analyst() 的完整返回值
         verbose:        是否打印中间步骤日志
+        feedback_note:  人工干预补充指导（可选）
+        on_event:       实时日志回调函数 Callable[[str], None]（可选）
 
     返回：
         {{
@@ -253,7 +260,12 @@ def run_modeler(analyst_result: dict, verbose: bool = True) -> dict:
         }}
     """
     start = time.time()
-    _log  = lambda msg: print(f"[Modeler] {msg}") if verbose else None
+    def _log(msg: str):
+        line = f"[Modeler] {msg}"
+        if verbose:
+            print(line)
+        if on_event:
+            on_event(line)
 
     analyst_output = analyst_result.get("output", {})
 
@@ -279,17 +291,23 @@ def run_modeler(analyst_result: dict, verbose: bool = True) -> dict:
     _log("Step 3：LLM 建模推荐中...")
     chain = _build_modeler_chain()
 
+    feedback_block = (
+        f"\n【人工补充指导（请优先采纳）】\n{feedback_note}\n"
+        if feedback_note else ""
+    )
+
     try:
         raw = chain.invoke({
-            "background":  analyst_output.get("background", ""),
-            "constraints": "\n".join(
+            "background":     analyst_output.get("background", ""),
+            "constraints":    "\n".join(
                 f"- {c}" for c in analyst_output.get("constraints", [])
             ),
-            "objectives":  "\n".join(
+            "objectives":     "\n".join(
                 f"{i+1}. {o}"
                 for i, o in enumerate(analyst_output.get("objectives", []))
             ),
-            "rag_context": rag_context,
+            "feedback_block": feedback_block,
+            "rag_context":    rag_context,
         })
         parsed = _parse_json_output(raw)
         output = _validate_and_fill(parsed, rag_sources)

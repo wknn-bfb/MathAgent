@@ -10,12 +10,16 @@ Phase 4: LangGraph 编排 —— 串联 Analyst / Modeler / Coder / Writer 四�
 
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
+import queue
+import threading
 import traceback
 import uuid
-from typing import Any
+from typing import Any, Callable
 
+from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import StateGraph, END
 from typing_extensions import TypedDict
 
@@ -58,18 +62,35 @@ def _ensure_dict(val) -> dict:
     return {}
 
 
+_EVENT_CALLBACK: contextvars.ContextVar[Callable[[str], None] | None] = (
+    contextvars.ContextVar("mathagent_event_cb", default=None)
+)
+
+
+def _emit_event(msg: str) -> None:
+    cb = _EVENT_CALLBACK.get()
+    if cb is not None:
+        try:
+            cb(msg)
+        except Exception:
+            pass
+
+
 def _safe_run(agent_name: str, fn, *args, **kwargs) -> tuple[Any, str | None]:
     """
     包装 Agent 调用，捕获所有异常并返回 (result, error_msg)。
     成功时 error_msg = None；失败时 result = None。
     """
+    _emit_event(f"[{agent_name}] 开始执行...")
     try:
         result = fn(*args, **kwargs)
         logger.info("[%s] ✅ 执行成功", agent_name)
+        _emit_event(f"[{agent_name}] ✅ 执行完成")
         return result, None
     except Exception:
         err = traceback.format_exc()
         logger.warning("[%s] ❌ 执行失败，已降级\n%s", agent_name, err)
+        _emit_event(f"[{agent_name}] ❌ 执行失败，已降级")
         return None, err
 
 
@@ -98,10 +119,19 @@ def analyst_node(state: GraphState) -> GraphState:
     from agents.analyst import run_analyst  # type: ignore
 
     session_id, data_context = _prepare_data_context(state)
+    feedback = state.get("human_feedback") or {}
+    analyst_note = feedback.get("analyst_note", "")
+    cb = _EVENT_CALLBACK.get()
+
+    kwargs: dict[str, Any] = {}
     if data_context:
-        result, err = _safe_run("Analyst", run_analyst, state["problem_text"], data_context=data_context)
-    else:
-        result, err = _safe_run("Analyst", run_analyst, state["problem_text"])
+        kwargs["data_context"] = data_context
+    if analyst_note:
+        kwargs["feedback_note"] = analyst_note
+    if cb is not None:
+        kwargs["on_event"] = cb
+
+    result, err = _safe_run("Analyst", run_analyst, state["problem_text"], **kwargs)
 
     # 防御：run_analyst 若异常降级返回 str，统一包成标准 dict
     if isinstance(result, str):
@@ -129,10 +159,21 @@ def modeler_node(state: GraphState) -> GraphState:
     from agents.modeler import run_modeler  # type: ignore
 
     analyst_result = _ensure_dict(state.get("analyst_result"))
+    feedback = state.get("human_feedback") or {}
+    modeler_note = feedback.get("modeler_note", "")
+    cb = _EVENT_CALLBACK.get()
+
+    kwargs: dict[str, Any] = {}
+    if modeler_note:
+        kwargs["feedback_note"] = modeler_note
+    if cb is not None:
+        kwargs["on_event"] = cb
+
     result, err = _safe_run(
         "Modeler",
         run_modeler,
         analyst_result,
+        **kwargs,
     )
 
     new_error_log = list(state.get("error_log") or [])
@@ -172,6 +213,12 @@ def coder_node(state: GraphState) -> GraphState:
         coder_kwargs["data_files"] = data_files
     if data_context:
         coder_kwargs["data_context"] = data_context
+    coder_note = feedback.get("coder_note", "")
+    if coder_note:
+        coder_kwargs["feedback_note"] = coder_note
+    cb = _EVENT_CALLBACK.get()
+    if cb is not None:
+        coder_kwargs["on_event"] = cb
 
     result, err = _safe_run(
         "Coder",
@@ -237,38 +284,36 @@ def writer_node(state: GraphState) -> GraphState:
 #
 # 当前 Phase 4：所有条件路由直接返回下一节点（不中断）。
 #
+def _route_entry(state: GraphState) -> str:
+    """根据 current_stage 决定 StateGraph 的断点入口，实现真正的图级断点续跑"""
+    stage = state.get("current_stage", "init")
+    mapping = {
+        "init":         "analyst_node",
+        "analyst_done": "modeler_node",
+        "modeler_done": "coder_node",
+        "coder_done":   "writer_node",
+        "writer_done":  END,
+    }
+    return mapping.get(stage, "analyst_node")
+
+
 def _route_after_analyst(state: GraphState) -> str:
-    """
-    Phase 5 在此处实现人工干预逻辑：
-        if state["human_feedback"].get("after_analyst"):
-            return "human_analyst_review"
-    """
     return "modeler_node"
 
 
 def _route_after_modeler(state: GraphState) -> str:
-    """
-    Phase 5 在此处实现人工干预逻辑：
-        if state["human_feedback"].get("after_modeler"):
-            return "human_modeler_review"
-    """
     return "coder_node"
 
 
 def _route_after_coder(state: GraphState) -> str:
-    """
-    Phase 5 在此处实现人工干预逻辑：
-        if state["human_feedback"].get("after_coder"):
-            return "human_coder_review"
-    """
     return "writer_node"
 
 
 # ── 图构建 ────────────────────────────────────────────────────────────────────
-def build_graph() -> StateGraph:
+def build_graph(checkpointer=None):
     """
     构建并编译 LangGraph StateGraph。
-    返回已编译的 CompiledGraph，可直接调用 .invoke() / .stream()。
+    支持传入 checkpointer（如 MemorySaver）以及基于 current_stage 的条件入口断点续跑。
     """
     builder = StateGraph(GraphState)
 
@@ -278,18 +323,25 @@ def build_graph() -> StateGraph:
     builder.add_node("coder_node",   coder_node)
     builder.add_node("writer_node",  writer_node)
 
-    # 入口
-    builder.set_entry_point("analyst_node")
+    # 条件入口：支持从 init / analyst_done / modeler_done / coder_done 恢复
+    builder.set_conditional_entry_point(
+        _route_entry,
+        {
+            "analyst_node": "analyst_node",
+            "modeler_node": "modeler_node",
+            "coder_node":   "coder_node",
+            "writer_node":  "writer_node",
+            END:            END,
+        },
+    )
 
-    # 带预留路由的边
+    # 边路由
     builder.add_conditional_edges("analyst_node", _route_after_analyst, {"modeler_node": "modeler_node"})
     builder.add_conditional_edges("modeler_node", _route_after_modeler, {"coder_node":   "coder_node"})
     builder.add_conditional_edges("coder_node",   _route_after_coder,   {"writer_node":  "writer_node"})
-
-    # writer 完成即结束
     builder.add_edge("writer_node", END)
 
-    return builder.compile()
+    return builder.compile(checkpointer=checkpointer)
 
 
 # ── 便捷入口 ──────────────────────────────────────────────────────────────────
@@ -362,35 +414,22 @@ def run_pipeline_stream(
     data_files: list[str] | None = None,
 ):
     """
-    流式运行接口：每个节点完成后立即 yield 当前 GraphState。
-    共 yield 最多 4 次：analyst_done / modeler_done / coder_done / writer_done。
-
-    Args:
-        problem_text:   赛题原文
-        human_feedback: Phase 5 干预数据，当前传 None 即可
-        initial_state:  干预后传入已有 state，系统根据 current_stage 跳过已完成节点
-                        从下一个节点继续执行，实现断点续跑
-        data_files:     附件数据文件路径列表（可选）
-
-    Yields:
-        GraphState（每个节点完成后各一次）
+    流式运行接口：基于编译后的 LangGraph StateGraph + MemorySaver Checkpointer 执行，
+    每个节点完成后立即 yield 当前 GraphState。
     """
     if initial_state is not None:
-        # 断点续跑：从 initial_state 继承所有已有结果
         state = dict(initial_state)
         state["problem_text"]   = problem_text
         state["human_feedback"] = human_feedback or state.get("human_feedback") or {}
         if data_files is not None:
             state["data_files"] = list(data_files)
             state["data_context"] = ""
-        resume_from = _STAGE_RESUME_INDEX.get(state.get("current_stage", "init"), 0)
         logger.info(
-            "🔄 Pipeline 断点续跑，跳过前 %d 个节点，从 %s 开始",
-            resume_from,
-            _NODE_SEQUENCE[resume_from][1] if resume_from < len(_NODE_SEQUENCE) else "（已全部完成）",
+            "🔄 Pipeline 图级断点续跑，当前阶段=%s → 入口=%s",
+            state.get("current_stage", "init"),
+            _route_entry(state),
         )
     else:
-        # 全新运行
         state = {
             "problem_text":   problem_text,
             "data_files":     list(data_files or []),
@@ -405,32 +444,80 @@ def run_pipeline_stream(
             "error_log":      [],
             "needs_review":   False,
         }
-        resume_from = 0
-        logger.info("🚀 Pipeline 流式启动，problem_text 长度=%d", len(problem_text))
+        logger.info("🚀 Pipeline 图流式启动，problem_text 长度=%d", len(problem_text))
 
-    # ── 逐节点执行并 yield ────────────────────────────────────────
-    for node_fn, stage_name in _NODE_SEQUENCE[resume_from:]:
-        try:
-            state = node_fn(state)
-        except Exception:
-            import traceback as _tb
-            err = _tb.format_exc()
-            logger.warning("节点 %s 崩溃（未被内部捕获）:\n%s", stage_name, err)
-            state = {
-                **state,
-                "current_stage": stage_name,
-                "error_log": list(state.get("error_log") or []) + [
-                    {"stage": stage_name.replace("_done", ""), "error": err}
-                ],
-                "needs_review": True,
-            }
-        yield dict(state)
+    graph = build_graph(checkpointer=MemorySaver())
+    thread_id = state.get("session_id") or str(uuid.uuid4())[:8]
+    run_cfg = {"configurable": {"thread_id": f"{thread_id}_{uuid.uuid4().hex[:6]}"}}
+
+    for update in graph.stream(state, config=run_cfg, stream_mode="updates"):
+        if not isinstance(update, dict):
+            continue
+        for _node_name, node_state in update.items():
+            if isinstance(node_state, dict):
+                state = dict(node_state)
+                yield dict(state)
 
     logger.info(
         "🏁 Pipeline 流式结束，needs_review=%s，error_log 条数=%d",
         state.get("needs_review"),
         len(state.get("error_log") or []),
     )
+
+
+def run_pipeline_live(
+    problem_text: str,
+    human_feedback: dict | None = None,
+    initial_state: dict | None = None,
+    data_files: list[str] | None = None,
+):
+    """
+    带实时过程日志的流式运行接口，供 Web UI 实时展示 Coder 工具调用与各阶段进度。
+
+    Yields:
+        ("log", msg, current_state)    # 节点内部实时日志行
+        ("state", "", new_state)       # 某个图节点完成后的完整 GraphState
+    """
+    q: queue.Queue = queue.Queue()
+    latest_state = dict(initial_state) if initial_state is not None else {
+        "problem_text": problem_text,
+        "current_stage": "init",
+        "needs_review": False,
+    }
+
+    def _cb(msg: str) -> None:
+        q.put(("log", msg, None))
+
+    def _worker() -> None:
+        token = _EVENT_CALLBACK.set(_cb)
+        try:
+            for st in run_pipeline_stream(
+                problem_text,
+                human_feedback=human_feedback,
+                initial_state=initial_state,
+                data_files=data_files,
+            ):
+                q.put(("state", "", st))
+        except Exception:
+            q.put(("error", traceback.format_exc(), None))
+        finally:
+            _EVENT_CALLBACK.reset(token)
+            q.put(("done", "", None))
+
+    worker = threading.Thread(target=_worker, daemon=True)
+    worker.start()
+
+    while True:
+        kind, payload, st = q.get()
+        if kind == "done":
+            break
+        if kind == "state":
+            latest_state = st
+            yield ("state", "", latest_state)
+        elif kind == "log":
+            yield ("log", payload, latest_state)
+        elif kind == "error":
+            yield ("error", payload, latest_state)
 
 # ── __main__ 快速验证（不依赖真实 Agent） ─────────────────────────────────────
 if __name__ == "__main__":

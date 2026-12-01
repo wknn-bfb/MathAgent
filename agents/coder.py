@@ -116,8 +116,9 @@ def _build_context(
     analyst_output: dict,
     modeler_output: dict,
     data_context: str = "",
+    feedback_note: str = "",
 ) -> str:
-    """将 Analyst + Modeler + 附件数据摘要压缩为 Coder 的背景上下文"""
+    """将 Analyst + Modeler + 附件数据摘要 + 人工指导压缩为 Coder 的背景上下文"""
     background   = analyst_output.get("background", "")
     constraints  = analyst_output.get("constraints", [])
     assumptions  = modeler_output.get("assumptions", [])
@@ -146,6 +147,8 @@ def _build_context(
 整体求解思路：{framework}"""
     if data_context:
         ctx += f"\n\n附件数据（已挂载至环境变量 DATA_DIR，文件名列表为 DATA_FILES）：\n{data_context}"
+    if feedback_note:
+        ctx += f"\n\n【人工干预指导（请务必遵守）】\n{feedback_note}"
     return ctx
 
 
@@ -418,23 +421,49 @@ def _run_react_step(
     session_id: str,
     verbose: bool,
     step_label: str,
+    on_event=None,
 ) -> dict:
     """
-    执行单个小问的 ReAct 循环。
+    执行单个小问的 ReAct 循环（支持实时工具调用事件回调）。
     返回该步骤的代码、工具输出及图表路径摘要。
     """
-    _log = lambda msg: print(f"[Coder]  {msg}") if verbose else None
+    def _log(msg: str):
+        line = f"[Coder] {msg}"
+        if verbose:
+            print(line)
+        if on_event:
+            on_event(line)
+
     _log(f"{step_label} ReAct 推理中...")
 
     # 注入 session_id 到工具调用（通过在 prompt 里说明）
     full_prompt = task_prompt + f"\n\n注意：调用工具时 session_id 请使用 \"{session_id}\""
+    run_cfg = {"recursion_limit": (config.MAX_RETRY + 1) * 4}
 
     try:
-        result = agent.invoke(
-            {"messages": [HumanMessage(content=full_prompt)]},
-            config={"recursion_limit": (config.MAX_RETRY + 1) * 4},
-        )
-        messages = result.get("messages", [])
+        if hasattr(agent, "stream") and on_event is not None:
+            messages = [HumanMessage(content=full_prompt)]
+            for chunk in agent.stream(
+                {"messages": [HumanMessage(content=full_prompt)]},
+                config=run_cfg,
+                stream_mode="updates",
+            ):
+                if not isinstance(chunk, dict):
+                    continue
+                for node_name, payload in chunk.items():
+                    new_msgs = (payload or {}).get("messages", [])
+                    messages.extend(new_msgs)
+                    for m in new_msgs:
+                        for tc in (getattr(m, "tool_calls", None) or []):
+                            _log(f"  {step_label} 调用工具: {tc.get('name')}")
+                        if getattr(m, "name", None):
+                            _log(f"  {step_label} 工具返回: {m.name}")
+        else:
+            result = agent.invoke(
+                {"messages": [HumanMessage(content=full_prompt)]},
+                config=run_cfg,
+            )
+            messages = result.get("messages", [])
 
         tool_outputs = _extract_tool_outputs(messages)
         num_results  = _extract_numerical_results(messages)
@@ -444,7 +473,7 @@ def _run_react_step(
             if hasattr(m, 'name') and m.name in
                ("python_executor", "plot_generator", "web_search")
         )
-        _log(f"  完成，工具调用 {tool_calls} 次")
+        _log(f"  {step_label} 完成，工具调用 {tool_calls} 次")
 
         return {
             "success":           bool(tool_outputs["stdout"] or num_results),
@@ -513,6 +542,8 @@ def run_coder(
     session_id: str | None = None,
     data_files: list[str] | None = None,
     data_context: str = "",
+    feedback_note: str = "",
+    on_event=None,
 ) -> dict:
     """
     运行 Coder Agent。
@@ -558,7 +589,12 @@ def run_coder(
         or (existing_coder_result or {}).get("session_id")
         or str(uuid.uuid4())[:8]
     )
-    _log       = lambda msg: print(f"[Coder] {msg}") if verbose else None
+    def _log(msg: str):
+        line = f"[Coder] {msg}"
+        if verbose:
+            print(line)
+        if on_event:
+            on_event(line)
 
     if data_files:
         from utils.data_loader import build_data_context
@@ -580,7 +616,12 @@ def run_coder(
          + (f"（仅重算：{sorted(target_set)}）" if target_set else ""))
 
     # ── 构建 ReAct Agent ──────────────────────────────────────────
-    context = _build_context(analyst_output, modeler_output, data_context=data_context)
+    context = _build_context(
+        analyst_output,
+        modeler_output,
+        data_context=data_context,
+        feedback_note=feedback_note,
+    )
     system_prompt = CODER_SYSTEM.format(context=context)
 
     llm   = _get_llm()
@@ -634,7 +675,7 @@ def run_coder(
             has_data=has_data,
         )
         step_result = _run_react_step(
-            agent, task_prompt, session_id, verbose, step_label
+            agent, task_prompt, session_id, verbose, step_label, on_event=on_event
         )
 
         # ── 求解自检与一次定向修正 ──────────────────────────────────
@@ -645,7 +686,7 @@ def run_coder(
                 objective, verify_note, step_result.get("code", ""), step_result.get("stdout", "")
             )
             fixed_step = _run_react_step(
-                agent, fix_prompt, session_id, verbose, f"{step_label}[修正]"
+                agent, fix_prompt, session_id, verbose, f"{step_label}[修正]", on_event=on_event
             )
             # 保留未在修正步重复绘图时上一轮已成功的图表
             if not fixed_step.get("image_base64") and step_result.get("image_base64"):

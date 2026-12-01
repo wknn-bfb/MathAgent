@@ -193,14 +193,18 @@ def run_analyst(
     problem_text: str,
     verbose: bool = True,
     data_context: str = "",
+    feedback_note: str = "",
+    on_event=None,
 ) -> dict:
     """
     运行 Analyst Agent，返回标准化输出 JSON。
 
     参数：
-        problem_text: 赛题文本（PDF 预处理后的纯文本）
-        verbose:      是否打印中间步骤日志
-        data_context: 可选的附件数据探查摘要（EDA）
+        problem_text:  赛题文本（PDF 预处理后的纯文本）
+        verbose:       是否打印中间步骤日志
+        data_context:  可选的附件数据探查摘要（EDA）
+        feedback_note: 人工干预补充指导（可选）
+        on_event:      实时日志回调函数 Callable[[str], None]（可选）
 
     返回：
         {
@@ -219,16 +223,22 @@ def run_analyst(
         }
     """
     start = time.time()
-    _log = lambda msg: print(f"[Analyst] {msg}") if verbose else None
+    def _log(msg: str):
+        line = f"[Analyst] {msg}"
+        if verbose:
+            print(line)
+        if on_event:
+            on_event(line)
 
     # ── Step 1：快速拆解小问，获取 RAG 查询列表 ──────────────────────
     _log("Step 1：拆解小问目标...")
     decompose_chain = _build_decompose_chain()
 
-    enriched_problem = (
-        f"{problem_text}\n\n【附件数据结构摘要】\n{data_context}"
-        if data_context else problem_text
-    )
+    enriched_problem = problem_text
+    if data_context:
+        enriched_problem += f"\n\n【附件数据结构摘要】\n{data_context}"
+    if feedback_note:
+        enriched_problem += f"\n\n【人工补充指导】\n{feedback_note}"
 
     try:
         decompose_raw = decompose_chain.invoke({"problem_text": problem_text[:2000]})

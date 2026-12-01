@@ -27,6 +27,7 @@ def _import_app_with_mocks():
         mod = types.ModuleType("graph.pipeline")
         mod.run_pipeline = lambda *a, **kw: {}
         mod.run_pipeline_stream = lambda *a, **kw: iter(())
+        mod.run_pipeline_live = lambda *a, **kw: iter(())
         mod.GraphState = dict
         graph_pkg = types.ModuleType("graph")
         graph_pkg.__path__ = [str(ROOT / "graph")]
@@ -46,6 +47,7 @@ def _import_app_with_mocks():
         import app.app as app_module
         return app_module
     finally:
+        sys.modules.pop("app.app", None)
         for k, orig in saved_modules.items():
             if orig is None:
                 sys.modules.pop(k, None)

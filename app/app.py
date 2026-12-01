@@ -23,7 +23,7 @@ import pandas as pd
 
 import config
 # ── Pipeline 导入 ─────────────────────────────────────────────────────────────
-from graph.pipeline import run_pipeline, run_pipeline_stream
+from graph.pipeline import run_pipeline, run_pipeline_stream, run_pipeline_live
 
 # ═════════════════════════════════════════════════════════════════════════════
 # 工具函数
@@ -283,89 +283,99 @@ def run_and_update(
             "needs_review":   False,
         }
 
+    live_logs: list[str] = []
+    state = current_state
+
+    def _yield_state(cur_state: dict):
+        stage  = cur_state.get("current_stage", "init")
+        review = cur_state.get("needs_review", False)
+
+        a_out    = _safe_get(cur_state, "analyst_result", "output", default={})
+        df_obj   = _list_to_df(_safe_get(a_out, "objectives",    default=[]), "目标")
+        df_con   = _list_to_df(_safe_get(a_out, "constraints",   default=[]), "约束")
+        df_var   = _list_to_df(_safe_get(a_out, "key_variables", default=[]), "关键变量")
+        raw_subs = _safe_get(a_out, "sub_questions", default=[])
+        if raw_subs:
+            df_subq = pd.DataFrame([
+                {"编号": i + 1, "小问描述": s if isinstance(s, str) else s.get("description", str(s))}
+                for i, s in enumerate(raw_subs)
+            ])
+        else:
+            df_subq = pd.DataFrame({"编号": [], "小问描述": []})
+
+        m_out    = _safe_get(cur_state, "modeler_result", "output", default={})
+        df_model = _models_to_df(_safe_get(m_out, "recommended_models", default=[]))
+
+        c_out     = _safe_get(cur_state, "coder_result", "output", default={})
+        sub_res   = _safe_get(c_out, "numerical_results", default={})
+        sub_list  = _safe_get(c_out, "sub_results",       default=[])
+        code_md   = _build_code_markdown(sub_list)
+        plots     = _safe_get(c_out, "plots", default=[])
+        image_b64 = _safe_get(c_out, "image_base64", default="")
+        if plots:
+            plot_html = "".join(_b64_to_pil_html(p) for p in plots[:6])
+        elif image_b64:
+            plot_html = _b64_to_pil_html(image_b64)
+        else:
+            plot_html = "<p style='color:#71717a; font-size:13px; text-align:center; padding:30px 0;'>暂无图表数据</p>"
+
+        w_out    = _safe_get(cur_state, "writer_result", "output", default={})
+        abstract = _safe_get(w_out, "abstract",            default="（空）")
+        assume   = _safe_get(w_out, "assumptions_section", default="（空）")
+        result_a = _safe_get(w_out, "result_analysis",     default="（空）")
+
+        log_text = _build_log(cur_state, live_logs=live_logs)
+        md_path = _write_export(cur_state) if stage == "writer_done" else None
+
+        return (
+            _progress_html(stage, review),
+            gr.update(value=_status_text(cur_state)),
+            df_subq,
+            df_obj,
+            df_con,
+            df_var,
+            df_model,
+            code_md,
+            json.dumps(sub_res, ensure_ascii=False, indent=2) if sub_res else "{}",
+            plot_html,
+            abstract,
+            assume,
+            result_a,
+            md_path,
+            log_text,
+            gr.update(value=""),
+            gr.update(value=""),
+            gr.update(value=""),
+            gr.update(value=""),
+            cur_state,
+        )
+
     try:
-        stream = run_pipeline_stream(
+        events = run_pipeline_live(
             problem_text,
             initial_state=eff_initial,
             data_files=data_files if eff_initial is None else None,
         )
-    except Exception:
-        err = traceback.format_exc()
-        yield (
-            _progress_html("init", True),
-            gr.update(value=f"❌ Pipeline 崩溃（未被降级捕获）:\n{err}"),
-            *([gr.update()] * 17),
-            current_state,
-        )
-        return
-
-    state = current_state
-    try:
-        for state in stream:
-            stage  = state.get("current_stage", "init")
-            review = state.get("needs_review", False)
-
-            a_out    = _safe_get(state, "analyst_result", "output", default={})
-            df_obj   = _list_to_df(_safe_get(a_out, "objectives",    default=[]), "目标")
-            df_con   = _list_to_df(_safe_get(a_out, "constraints",   default=[]), "约束")
-            df_var   = _list_to_df(_safe_get(a_out, "key_variables", default=[]), "关键变量")
-            raw_subs = _safe_get(a_out, "sub_questions", default=[])
-            if raw_subs:
-                import pandas as pd
-                df_subq = pd.DataFrame([
-                    {"编号": i + 1, "小问描述": s if isinstance(s, str) else s.get("description", str(s))}
-                    for i, s in enumerate(raw_subs)
-                ])
-            else:
-                import pandas as pd
-                df_subq = pd.DataFrame({"编号": [], "小问描述": []})
-
-            m_out    = _safe_get(state, "modeler_result", "output", default={})
-            df_model = _models_to_df(_safe_get(m_out, "recommended_models", default=[]))
-
-            c_out     = _safe_get(state, "coder_result", "output", default={})
-            sub_res   = _safe_get(c_out, "numerical_results", default={})
-            sub_list  = _safe_get(c_out, "sub_results",       default=[])
-            code_md   = _build_code_markdown(sub_list)
-            plots     = _safe_get(c_out, "plots", default=[])
-            image_b64 = _safe_get(c_out, "image_base64", default="")
-            if plots:
-                plot_html = "".join(_b64_to_pil_html(p) for p in plots[:6])
-            elif image_b64:
-                plot_html = _b64_to_pil_html(image_b64)
-            else:
-                plot_html = "<p style='color:#71717a; font-size:13px; text-align:center; padding:30px 0;'>暂无图表数据</p>"
-
-            w_out    = _safe_get(state, "writer_result", "output", default={})
-            abstract = _safe_get(w_out, "abstract",            default="（空）")
-            assume   = _safe_get(w_out, "assumptions_section", default="（空）")
-            result_a = _safe_get(w_out, "result_analysis",     default="（空）")
-
-            log_text = _build_log(state)
-            md_path = _write_export(state) if stage == "writer_done" else None
-
-            yield (
-                _progress_html(stage, review),
-                gr.update(value=_status_text(state)),
-                df_subq,
-                df_obj,
-                df_con,
-                df_var,
-                df_model,
-                code_md,
-                json.dumps(sub_res, ensure_ascii=False, indent=2) if sub_res else "{}",
-                plot_html,
-                abstract,
-                assume,
-                result_a,
-                md_path,
-                log_text,
-                gr.update(value=""),
-                gr.update(value=""),
-                gr.update(value=""),
-                gr.update(value=""),
-                state,
-            )
+        for kind, payload, ev_state in events:
+            if kind == "log":
+                live_logs.append(f"{datetime.now().strftime('%H:%M:%S')} {payload}")
+                yield (
+                    gr.update(),
+                    gr.update(value=f"⏳ {payload}"),
+                    *([gr.update()] * 12),
+                    "\n".join(live_logs[-80:]),
+                    *([gr.update()] * 5),
+                )
+            elif kind == "state":
+                state = ev_state
+                yield _yield_state(state)
+            elif kind == "error":
+                yield (
+                    _progress_html("init", True),
+                    gr.update(value=f"❌ Pipeline 崩溃（未被降级捕获）:\n{payload}"),
+                    *([gr.update()] * 17),
+                    state,
+                )
     except Exception:
         err = traceback.format_exc()
         yield (
@@ -408,14 +418,18 @@ def _status_text(state: dict) -> str:
     return f"节点状态: {label} {suffix}"
 
 
-def _build_log(state: dict) -> str:
+def _build_log(state: dict, live_logs: list[str] | None = None) -> str:
     lines = [
         f"TIMESTAMP: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
         f"LAST_STAGE: {state.get('current_stage')}",
         f"NEEDS_REVIEW: {state.get('needs_review')}",
         "",
-        "─── ERROR LOG TRACE ───",
     ]
+    if live_logs:
+        lines.append("─── LIVE EXECUTION STREAM ───")
+        lines.extend(live_logs[-80:])
+        lines.append("")
+    lines.append("─── ERROR LOG TRACE ───")
     for e in state.get("error_log") or []:
         lines.append(f"[{e.get('stage')}] {e.get('error', '')[:300]}")
     if not state.get("error_log"):
@@ -469,7 +483,12 @@ def prefill_coder(state: dict):
     return gr.update(value=ids)
 
 
-def rerun_from_analyst(override_obj: str, override_con: str, state: dict) -> Generator:
+def rerun_from_analyst(
+    override_obj: str,
+    override_con: str,
+    modeler_note: str,
+    state: dict,
+) -> Generator:
     if state is None:
         state = {}
     problem_text = state.get("problem_text", "")
@@ -479,6 +498,12 @@ def rerun_from_analyst(override_obj: str, override_con: str, state: dict) -> Gen
     if override_con.strip():
         feedback["after_analyst"]["constraints"] = [l.strip() for l in override_con.splitlines() if l.strip()]
     new_state = dict(state)
+    new_feedback = dict(new_state.get("human_feedback") or {})
+    if modeler_note and modeler_note.strip():
+        new_feedback["modeler_note"] = modeler_note.strip()
+    else:
+        new_feedback.pop("modeler_note", None)
+    new_state["human_feedback"] = new_feedback
     if feedback["after_analyst"]:
         new_state.setdefault("analyst_result", {})
         new_state["analyst_result"].setdefault("output", {})
@@ -487,11 +512,22 @@ def rerun_from_analyst(override_obj: str, override_con: str, state: dict) -> Gen
     yield from run_and_update(problem_text, new_state, initial_state=new_state)
 
 
-def rerun_from_modeler(override_models: str, state: dict) -> Generator:
+def rerun_from_modeler(
+    override_models: str,
+    coder_note: str,
+    state: dict,
+) -> Generator:
     if state is None:
         state = {}
     problem_text = state.get("problem_text", "")
     new_state = dict(state)
+    new_feedback = dict(new_state.get("human_feedback") or {})
+    if coder_note and coder_note.strip():
+        new_feedback["coder_note"] = coder_note.strip()
+    else:
+        new_feedback.pop("coder_note", None)
+    new_feedback.pop("rerun_sub_questions", None)
+    new_state["human_feedback"] = new_feedback
     if override_models.strip():
         try:
             models = json.loads(override_models)
@@ -504,7 +540,11 @@ def rerun_from_modeler(override_models: str, state: dict) -> Generator:
     yield from run_and_update(problem_text, new_state, initial_state=new_state)
 
 
-def rerun_from_coder(override_rerun: str, state: dict) -> Generator:
+def rerun_from_coder(
+    override_rerun: str,
+    coder_rerun_note: str,
+    state: dict,
+) -> Generator:
     if state is None:
         state = {}
     problem_text = state.get("problem_text", "")
@@ -520,8 +560,10 @@ def rerun_from_coder(override_rerun: str, state: dict) -> Generator:
             new_feedback.pop("rerun_sub_questions", None)
     else:
         new_feedback.pop("rerun_sub_questions", None)
+    if coder_rerun_note and coder_rerun_note.strip():
+        new_feedback["coder_note"] = coder_rerun_note.strip()
     new_state["human_feedback"] = new_feedback
-    # 回退到 modeler_done，使 pipeline 从 coder_node 重新执行选中（或全部）小问
+    # 回退到 modeler_done，使 StateGraph 从 coder_node 重新执行选中（或全部）小问
     new_state["current_stage"] = "modeler_done"
     yield from run_and_update(problem_text, new_state, initial_state=new_state)
 
@@ -848,6 +890,10 @@ def build_app() -> gr.Blocks:
                             btn_prefill_analyst  = gr.Button("Fetch Current Analytical State", size="sm")
                             override_objectives  = gr.Textbox(label="覆盖优化目标 (Per line)", lines=3)
                             override_constraints = gr.Textbox(label="覆盖约束条件 (Per line)", lines=3)
+                            feedback_modeler_note = gr.Textbox(
+                                label="给 Modeler 的自然语言指导（可选，如：第2问优先采用 NSGA-II）",
+                                lines=2,
+                            )
                             btn_rerun_analyst = gr.Button("Apply & Rerun Modeler", elem_classes=["btn-warn"])
 
                     # ── Tab 2：建模方案 ──────────────────────────────────────────────
@@ -858,6 +904,10 @@ def build_app() -> gr.Blocks:
                             btn_prefill_modeler = gr.Button("Fetch Current Model JSON", size="sm")
                             gr.Markdown('''格式规范：`[{"name":"...","applicable_to":"...","reason":"...","limitation":"...","reference_source":"..."}]`''')
                             override_models   = gr.Textbox(label="输入重构模型列表 JSON", lines=5)
+                            feedback_coder_note = gr.Textbox(
+                                label="给 Coder 的自然语言指导（可选，如：使用 scipy.optimize.milp 并输出敏感性分析）",
+                                lines=2,
+                            )
                             btn_rerun_modeler = gr.Button("Apply & Rerun Coder", elem_classes=["btn-warn"])
 
                     # ── Tab 3：求解代码 ──────────────────────────────────────────────
@@ -869,6 +919,10 @@ def build_app() -> gr.Blocks:
                         with gr.Accordion("Intervention: Target Task Recalibration", open=False, elem_classes=["intervention"]):
                             btn_prefill_coder = gr.Button("Select All Question Sub-indices", size="sm")
                             override_rerun  = gr.Textbox(label="指定重算的小问索引 (例如 1,3)")
+                            feedback_coder_rerun_note = gr.Textbox(
+                                label="重算修正指导（可选，如：改用离散整数约束重算）",
+                                lines=2,
+                            )
                             btn_rerun_coder = gr.Button("Re-execute Selected Index", elem_classes=["btn-warn"])
 
                     # ── Tab 4：论文写作 ──────────────────────────────────────────────
@@ -927,19 +981,19 @@ def build_app() -> gr.Blocks:
 
         btn_rerun_analyst.click(
             fn=rerun_from_analyst,
-            inputs=[override_objectives, override_constraints, app_state],
+            inputs=[override_objectives, override_constraints, feedback_modeler_note, app_state],
             outputs=_outputs,
         )
 
         btn_rerun_modeler.click(
             fn=rerun_from_modeler,
-            inputs=[override_models, app_state],
+            inputs=[override_models, feedback_coder_note, app_state],
             outputs=_outputs,
         )
 
         btn_rerun_coder.click(
             fn=rerun_from_coder,
-            inputs=[override_rerun, app_state],
+            inputs=[override_rerun, feedback_coder_rerun_note, app_state],
             outputs=_outputs,
         )
 
