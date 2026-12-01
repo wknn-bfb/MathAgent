@@ -100,14 +100,35 @@ Mix and match different models per agent inside the BYOK drawer (multimodal Writ
 
 ## 🏗 Architecture
 
-```mermaid
-flowchart LR
-    U[Problem / PDF / CSV / XLSX / MAT] --> API[FastAPI + SQLite + SSE]
-    API --> A[1. Analyst<br/>Task Decomposition · RAG]
-    A --> M[2. Modeler<br/>Hybrid Paper RAG · Tavily]
-    M --> C[3. Coder ReAct<br/>MCP Sandbox · Live Re-Run · Verification]
-    C --> W[4. Writer Dual-Template<br/>MCM English / CUMCM Chinese]
-    W --> UI[Next.js Studio<br/>Dual-Pane KaTeX · Zip Bundle]
+```text
+Problem / PDF / CSV / XLSX / MAT
+               │
+               ▼
+┌─────────────────────────────────────────────────────────────┐
+│              FastAPI + SQLite + SSE Event Bus               │
+│   (Auto Mode · Step-by-Step Gate · Instant Cancel · Clone)  │
+└────┬───────────────────────┬───────────────────────┬────────┘
+     │                       │                       │
+     ▼                       ▼                       ▼
+┌──────────┐          ┌──────────┐          ┌─────────────────┐
+│ Analyst  │          │ Modeler  │          │  Coder (ReAct)  │
+│ Sub-tasks│          │ Hybrid   │          │  MCP Sandbox    │
+│ Prob RAG │          │ Paper RAG│          │  Live Re-Run    │
+│ Table UI │          │ + Tavily │          │  Checks & Plots │
+└────┬─────┘          └────┬─────┘          └────────┬────────┘
+     │                     │                         │
+     └─────────────────────┼─────────────────────────┘
+                           ▼
+            ┌──────────────────────────────┐
+            │   Writer Agent (Dual-Mode)   │
+            │  MCM English / CUMCM Chinese │
+            │  Vision-Enabled / Text-Only  │
+            └──────────────┬───────────────┘
+                           ▼
+            ┌──────────────────────────────┐
+            │   Next.js Studio (4 Stages)  │
+            │  Dual-Pane KaTeX · Zip Bundle│
+            └──────────────────────────────┘
 ```
 
 ---
