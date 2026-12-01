@@ -5,7 +5,8 @@
 [![Python](https://img.shields.io/badge/Python-3.10+-blue.svg)](https://www.python.org/)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![LangGraph](https://img.shields.io/badge/LangGraph-0.3.21-orange.svg)](https://github.com/langchain-ai/langgraph)
-[![Gradio](https://img.shields.io/badge/Gradio-6.14.0-red.svg)](https://github.com/gradio-app/gradio)
+[![FastAPI](https://img.shields.io/badge/FastAPI-0.135-009688.svg)](https://fastapi.tiangolo.com/)
+[![Next.js](https://img.shields.io/badge/Next.js-15-black.svg)](https://nextjs.org/)
 
 ---
 
@@ -61,22 +62,22 @@
          │  多模态 / 纯文本双轨     │
          └───────────┬─────────────┘
                      ▼
-         ┌─────────────────────────┐
-         │    Gradio Web UI        │
-         │  流式日志 · 标签页分离   │
-         │  非阻塞人工干预面板      │
-         └─────────────────────────┘
+         ┌──────────────────────────────────────┐
+         │    FastAPI + Next.js Studio (v2.0)   │
+         │  BYOK 密钥 · SSE 实时流 · SQLite 会话 │
+         │  逐步审阅 · 单问重跑 · KaTeX 双栏交付 │
+         └──────────────────────────────────────┘
 ```
 
 ---
 
 ## ✨ 核心特性
 
-- **🤖 四阶段多智能体协同** — Analyst（赛题理解）→ Modeler（模型推荐）→ Coder（代码执行）→ Writer（论文生成），每个 Agent 由独立的 LLM 驱动，职责分明
-- **🔍 混合 RAG 检索** — 向量相似度 + BM25 关键词匹配 + RRF 融合重排，赛题库与论文库两套独立索引，解决纯向量检索易被背景描述干扰的问题
-- **🛡 MCP 安全沙箱** — Coder Agent 通过 MCP 协议调用 `python_executor`，对文件 I/O 与网络访问进行动态拦截，子进程超时熔断，确保代码执行安全
-- **📈 多模态论文写作** — 自动生成图表后直接传入视觉 LLM，实现图文互动的深度分析；纯文本模式下自动降级为文字描述
-- **🔧 人工干预 & 断点续跑** — 每个阶段结果可人工修改，支持从任意节点重跑后续流程，不浪费前置 Token
+- **🤖 四阶段多智能体协同** — Analyst（赛题理解）→ Modeler（模型推荐）→ Coder（代码执行）→ Writer（论文生成），每个 Agent 可独立配置模型端点与协议
+- **🔑 BYOK 运行时模型配置** — 前端支持用户自行填写 `Provider / Base URL / API Key / Model`（支持 DeepSeek、OpenAI、Anthropic、阿里百炼、智谱、Ollama 与自定义网关），并支持一键连通性测试；API Key 仅保存在浏览器 `localStorage`，服务端 SQLite 永不落盘明文凭证
+- **🔍 中文分词 + 混合 RAG 检索** — `jieba` 数学建模领域词典分词 + `BAAI/bge-small-zh-v1.5` 向量检索 + BM25 关键词 + RRF 融合重排
+- **🛡 MCP 安全沙箱 & 数值校验** — Coder Agent 在受限子进程沙箱执行 `python_executor` / `plot_generator` / `web_search`，支持跨小问变量传递、结果自检与单小问定向重跑
+- **📈 逐步审阅 & 可交互工作台** — 支持 `Auto 全自动` / `逐步审阅 (Step-by-Step)` / 运行中安全中止（Stop）；可直接在结构化表格与模型卡片上修订并续跑；Writer 提供双栏 Markdown + KaTeX 实时预览与 `.zip`（`.md` + `.tex` + `.docx` + `figures/*.png`）一键打包下载
 
 ---
 
@@ -104,10 +105,27 @@ MathAgent/
 │   ├── chroma_store/          # ChromaDB 持久化向量库（已构建，开箱即用）
 │   └── bm25_index.pkl         # BM25 索引文件（已构建）
 │
-├── app/
-│   └── app.py                 # Gradio Web 前端
+├── api/                       # FastAPI 后端服务与 SQLite 会话存储
+│   ├── main.py                # REST + SSE 接口（会话/上传/运行/导出）
+│   ├── runner.py              # 后台线程编排与实时事件广播
+│   ├── store.py               # SQLite 持久化与方案克隆
+│   └── presets.py             # 内置 CUMCM 真题与 CSV 样例生成
 │
-├── tests/                     # 单元测试（8 个文件）
+├── frontend/                  # Next.js + TypeScript + Tailwind 前端
+│   └── src/                   # BYOK 设置抽屉、四阶段编辑器、KaTeX 预览
+│
+├── utils/                     # 工具模块（LLM 工厂 / 数据加载 / 学术导出）
+│   ├── llm_factory.py         # 运行时 BYOK 注入与真实 Token 统计
+│   ├── data_loader.py         # PDF 文本提取与 CSV/XLSX/MAT EDA
+│   └── exporter.py            # .md / .tex / .docx / figures 打包导出
+│
+├── app/
+│   └── app.py                 # Gradio 传统版 Web 前端（保留兼容）
+│
+├── start.py                   # 前后端一键启动脚本（FastAPI + Next.js）
+├── scripts/dev.ps1            # Windows PowerShell 启动脚本
+│
+├── tests/                     # 单元测试与 API/E2E 测试套件
 │   ├── test_analyst.py
 │   ├── test_modeler.py
 │   ├── test_coder.py
@@ -133,46 +151,38 @@ MathAgent/
 ### 1. 环境要求
 
 - Python **3.10+**
-- pip
+- Node.js **18+**（用于 Next.js 前端工作台）
 
 ### 2. 安装依赖
 
 ```bash
-git clone https://github.com/<your-username>/MathAgent.git
+git clone https://github.com/wknn-bfb/MathAgent.git
 cd MathAgent
 pip install -r requirements.txt
+cd frontend && npm install && cd ..
 ```
 
-### 3. 配置 API Key
+### 3. 启动 MathAgent Studio（推荐）
 
 ```bash
-cp .env.example .env
+python start.py
 ```
 
-编辑 `.env`，填入你的 API Key：
+Windows PowerShell 也可直接运行：
 
-```env
-DEEPSEEK_API_KEY=sk-xxxxxxxxxxxxxxxx     # 必填
-ANTHROPIC_API_KEY=sk-ant-xxxxxxxxxxxxxxxx # 必填（Writer 默认用 Claude）
-TAVILY_API_KEY=tvly-xxxxxxxxxxxxxxxx      # 必填（web_search 工具）
+```powershell
+.\scripts\dev.ps1
 ```
 
-> LLM 模型可在 `.env` 中覆盖，详见 [配置参考](#-配置参考)。
+启动后访问 `http://127.0.0.1:3000` 打开 Next.js 工作台（FastAPI 后端运行在 `http://127.0.0.1:8000`）。
 
-### 4. 启动
+> 若仅需旧版 Gradio 界面，仍可运行 `python app/app.py`（默认 `http://127.0.0.1:7860`）。
 
-```bash
-python app/app.py
-```
+### 4. 配置模型密钥（BYOK）与使用
 
-浏览器打开 Gradio 提供的本地链接（默认 `http://127.0.0.1:7860`）。
-
-### 5. 使用
-
-1. 在左侧输入框粘贴数学建模赛题文本（也可以从 `data/problems/` 中找到历年真题）
-2. 点击 **「开始建模」**
-3. 观察右侧 5 个 Tab 页逐步展示：问题分析 → 建模方案 → 求解代码 → 论文写作 → 运行日志
-4. 如需修改某个阶段的结果，在对应 Tab 下的干预面板中编辑并点击重跑
+1. 点击右上角 **「配置 API Key」**，选择服务商模板（DeepSeek / OpenAI / Anthropic / Qwen / GLM / Ollama / 自定义），填入 `Base URL`、`API Key` 与 `Model`，点击 **「测试默认连接」** 验证连通性（也可选在 `.env` 配置后端兜底环境变量）
+2. 从左侧内置 CUMCM 样例库一键导入题干与示例 CSV，或粘贴题目、上传 `.pdf / .csv / .xlsx / .mat` 附件
+3. 选择 **Auto 全自动** 或 **逐步审阅**，点击 **「开始建模」** 实时查看 SSE 终端、修订各阶段表格与模型卡片，并在 Writer 双栏预览后导出 `.zip` 学术交付包
 
 ---
 
