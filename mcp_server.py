@@ -19,6 +19,7 @@ import sys
 import tempfile
 import textwrap
 import threading
+import uuid
 from pathlib import Path
 
 # 项目根目录
@@ -29,6 +30,67 @@ import config
 from mcp.server.fastmcp import FastMCP
 
 mcp = FastMCP("MathAgent Tools")
+
+
+# ══════════════════════════════════════════════════════════════════
+# 沙箱前置注入（python_executor / plot_generator 共用）
+
+def _build_sandbox_prefix(tmp_dir: str) -> str:
+    """构建受控临时目录、文件写入隔离及网络阻断前置代码"""
+    return textwrap.dedent(f"""
+import builtins as _builtins
+import io as _io
+import os as _os
+import socket as _socket
+from pathlib import Path as _Path
+
+# 受控目录：代码只允许写入此路径
+TMP_DIR = r"{tmp_dir}"
+_os.makedirs(TMP_DIR, exist_ok=True)
+_os.environ.setdefault("MPLCONFIGDIR", _os.path.join(TMP_DIR, ".mplconfig"))
+_os.makedirs(_os.environ["MPLCONFIGDIR"], exist_ok=True)
+
+_ABS_TMP_PATH = _Path(_os.path.realpath(TMP_DIR))
+
+# 拦截 open() / io.open()，禁止写入 TMP_DIR 以外的路径
+_original_open = _builtins.open
+def _sandboxed_open(file, mode="r", *args, **kwargs):
+    if "encoding" not in kwargs and "b" not in mode:
+        kwargs["encoding"] = "utf-8"
+
+    if isinstance(file, (str, _os.PathLike)) and any(m in mode for m in ("w", "a", "x", "+")):
+        abs_file = _Path(_os.path.realpath(_os.fspath(file)))
+        if not abs_file.is_relative_to(_ABS_TMP_PATH):
+            raise PermissionError(
+                f"沙箱限制：只允许写入 {{TMP_DIR}}，拒绝写入 {{file}}"
+            )
+    return _original_open(file, mode, *args, **kwargs)
+
+_builtins.open = _sandboxed_open
+_io.open = _sandboxed_open
+
+# 禁止网络访问（覆盖 socket）
+class _BlockedSocket(_socket.socket):
+    def connect(self, *a, **kw):
+        raise PermissionError("沙箱限制：代码执行环境禁止网络访问")
+    def connect_ex(self, *a, **kw):
+        raise PermissionError("沙箱限制：代码执行环境禁止网络访问")
+
+_socket.socket = _BlockedSocket
+def _blocked_create_connection(*a, **kw):
+    raise PermissionError("沙箱限制：代码执行环境禁止网络访问")
+_socket.create_connection = _blocked_create_connection
+""")
+
+
+def _build_subprocess_env(tmp_dir: str) -> dict[str, str]:
+    """构建子进程环境变量，将 Matplotlib 缓存目录限制在 tmp_dir 内并抑制非致命警告"""
+    env = os.environ.copy()
+    mpl_dir = os.path.join(tmp_dir, ".mplconfig")
+    os.makedirs(mpl_dir, exist_ok=True)
+    env["MPLCONFIGDIR"] = mpl_dir
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    return env
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -47,58 +109,19 @@ def python_executor(code: str, session_id: str = "default") -> dict:
         {
             "stdout":     标准输出内容,
             "stderr":     错误输出内容,
-            "success":    是否成功（无异常且无 stderr）,
+            "success":    是否成功（进程退出码为 0）,
             "elapsed_ms": 执行耗时毫秒数,
             "tmp_dir":    本次可写入的临时目录路径
         }
     """
     import time
 
-    # ── 建立受控临时目录 ───────────────────────────────────────────
     tmp_dir = _ensure_tmp_dir(session_id)
-
-    # ── 注入沙箱前置代码 ──────────────────────────────────────────
-    # 1. 把临时目录注入为 TMP_DIR 变量，代码可以用它写文件
-    # 2. 拦截危险的文件写入路径
-    sandbox_prefix = textwrap.dedent(f"""
-import os as _os
-import sys as _sys
-
-# 受控目录：代码只允许写入此路径
-TMP_DIR = r"{tmp_dir}"
-_os.makedirs(TMP_DIR, exist_ok=True)
-
-# 拦截 open()，禁止写入 TMP_DIR 以外的路径
-_original_open = open
-def open(file, mode="r", *args, **kwargs):
-    # 强制默认使用 utf-8 编码，除非是二进制模式 'b' 或用户已指定编码
-    if "encoding" not in kwargs and "b" not in mode:
-        kwargs["encoding"] = "utf-8"
-        
-    if isinstance(file, str) and any(m in mode for m in ("w", "a", "x")):
-        abs_file = _os.path.abspath(file)
-        abs_tmp  = _os.path.abspath(TMP_DIR)
-        if not abs_file.startswith(abs_tmp):
-            raise PermissionError(
-                f"沙箱限制：只允许写入 {{TMP_DIR}}，拒绝写入 {{file}}"
-            )
-    return _original_open(file, mode, *args, **kwargs)
-import builtins as _builtins
-_builtins.open = open
-
-# 禁止网络访问（覆盖 socket）
-import socket as _socket
-_original_socket = _socket.socket
-class _BlockedSocket(_socket.socket):
-    def connect(self, *a, **kw):
-        raise PermissionError("沙箱限制：代码执行环境禁止网络访问")
-_socket.socket = _BlockedSocket
-""")
-
+    sandbox_prefix = _build_sandbox_prefix(tmp_dir)
     full_code = sandbox_prefix + "\n" + code
 
-    # ── 写入临时脚本文件执行 ──────────────────────────────────────
     start = time.time()
+    script_path = None
     try:
         with tempfile.NamedTemporaryFile(
             mode="w", suffix=".py", delete=False, encoding="utf-8"
@@ -111,12 +134,15 @@ _socket.socket = _BlockedSocket
             capture_output=True,
             text=True,
             encoding="utf-8",
+            errors="replace",
             timeout=config.EXECUTOR_TIMEOUT,
             cwd=str(ROOT),
+            env=_build_subprocess_env(tmp_dir),
         )
         stdout  = result.stdout.strip()
         stderr  = result.stderr.strip()
-        success = result.returncode == 0 and not stderr
+        # 仅当退出码为 0 时视为成功，避免库警告（UserWarning/DeprecationWarning）误触发重试
+        success = result.returncode == 0
 
     except subprocess.TimeoutExpired:
         stdout  = ""
@@ -127,10 +153,11 @@ _socket.socket = _BlockedSocket
         stderr  = f"执行器内部错误：{e}"
         success = False
     finally:
-        try:
-            os.unlink(script_path)
-        except Exception:
-            pass
+        if script_path:
+            try:
+                os.unlink(script_path)
+            except Exception:
+                pass
 
     elapsed_ms = int((time.time() - start) * 1000)
 
@@ -149,7 +176,7 @@ _socket.socket = _BlockedSocket
 @mcp.tool()
 def plot_generator(code: str, session_id: str = "default") -> dict:
     """
-    执行 matplotlib 绘图代码，返回 base64 图片和文字描述。
+    在沙箱中执行 matplotlib 绘图代码，保存 PNG 至 TMP_DIR 并返回 base64 图片和文字描述。
 
     Args:
         code:       matplotlib 绘图代码（不需要包含 plt.show()）
@@ -157,42 +184,57 @@ def plot_generator(code: str, session_id: str = "default") -> dict:
 
     Returns:
         {
-            "image_base64":    PNG 图片的 base64 编码字符串,
+            "image_base64":     PNG 图片的 base64 编码字符串,
+            "plot_path":        保存到 TMP_DIR 的 PNG 文件路径,
             "plot_description": 图表内容的文字描述（由 LLM 生成）,
-            "format":          "png",
-            "success":         是否成功,
-            "stderr":          错误信息（成功时为空）
+            "format":           "png",
+            "success":          是否成功,
+            "stderr":           错误信息（成功时为空）
         }
     """
     tmp_dir = _ensure_tmp_dir(session_id)
+    sandbox_prefix = _build_sandbox_prefix(tmp_dir)
+    plot_filename = f"plot_{uuid.uuid4().hex[:8]}.png"
+    plot_path = str(Path(tmp_dir) / plot_filename)
 
-    # ── 注入图片捕获代码 ──────────────────────────────────────────
-    capture_code = textwrap.dedent(f"""
+    capture_code = sandbox_prefix + textwrap.dedent(f"""
+import warnings as _warnings
+_warnings.filterwarnings("ignore", category=UserWarning)
+
 import matplotlib
 matplotlib.use("Agg")   # 非交互后端，不弹窗
 import matplotlib.pyplot as plt
-import base64, io, os
+import base64, io
 
-TMP_DIR = r"{tmp_dir}"
-os.makedirs(TMP_DIR, exist_ok=True)
+# 学术图表与中文显示默认配置
+plt.rcParams["font.sans-serif"] = [
+    "Microsoft YaHei", "SimHei", "PingFang SC",
+    "Noto Sans CJK SC", "WenQuanYi Micro Hei", "DejaVu Sans",
+]
+plt.rcParams["axes.unicode_minus"] = False
+plt.rcParams["figure.dpi"] = 150
+plt.rcParams["axes.grid"] = True
+plt.rcParams["grid.alpha"] = 0.25
+plt.rcParams["axes.spines.top"] = False
+plt.rcParams["axes.spines.right"] = False
+
+_PLOT_OUT_PATH = r"{plot_path}"
 
 # ── 用户绘图代码 ──────────────────────────────────────────────────
 {code}
-# ── 捕获图片到 BytesIO ────────────────────────────────────────────
+# ── 捕获并保存图片 ────────────────────────────────────────────────
 _buf = io.BytesIO()
 plt.savefig(_buf, format="png", dpi=150, bbox_inches="tight")
-plt.close("all")
 _buf.seek(0)
-_b64 = base64.b64encode(_buf.read()).decode("utf-8")
+_png_bytes = _buf.read()
+with open(_PLOT_OUT_PATH, "wb") as _pf:
+    _pf.write(_png_bytes)
+plt.close("all")
+_b64 = base64.b64encode(_png_bytes).decode("utf-8")
 print("PLOT_BASE64_START")
 print(_b64)
 print("PLOT_BASE64_END")
 """)
-
-    # 复用 python_executor 的沙箱机制执行绘图代码
-    # 注意：这里直接用 subprocess，不套沙箱前缀（matplotlib 需要正常文件访问）
-    import time
-    start = time.time()
 
     script_path = None
     try:
@@ -206,18 +248,29 @@ print("PLOT_BASE64_END")
             [sys.executable, script_path],
             capture_output=True,
             encoding="utf-8",
+            errors="replace",
             text=True,
             timeout=config.EXECUTOR_TIMEOUT,
             cwd=str(ROOT),
+            env=_build_subprocess_env(tmp_dir),
         )
         stderr = result.stderr.strip()
 
-        # 从 stdout 提取 base64
-        image_b64 = _extract_b64(result.stdout)
+        if result.returncode != 0:
+            return {
+                "image_base64":     "",
+                "plot_path":        "",
+                "plot_description": "",
+                "format":           "png",
+                "success":          False,
+                "stderr":           stderr or "绘图脚本执行失败",
+            }
 
+        image_b64 = _extract_b64(result.stdout)
         if not image_b64:
             return {
                 "image_base64":     "",
+                "plot_path":        "",
                 "plot_description": "",
                 "format":           "png",
                 "success":          False,
@@ -227,6 +280,7 @@ print("PLOT_BASE64_END")
     except subprocess.TimeoutExpired:
         return {
             "image_base64":     "",
+            "plot_path":        "",
             "plot_description": "",
             "format":           "png",
             "success":          False,
@@ -235,23 +289,24 @@ print("PLOT_BASE64_END")
     except Exception as e:
         return {
             "image_base64":     "",
+            "plot_path":        "",
             "plot_description": "",
             "format":           "png",
             "success":          False,
             "stderr":           f"绘图执行错误：{e}",
         }
     finally:
-        if script_path:  # ← 改成有条件删除
+        if script_path:
             try:
                 os.unlink(script_path)
             except Exception:
                 pass
 
-    # ── 生成图表文字描述（调用 LLM）──────────────────────────────
     plot_description = _generate_plot_description(code)
 
     return {
         "image_base64":     image_b64,
+        "plot_path":        plot_path,
         "plot_description": plot_description,
         "format":           "png",
         "success":          True,

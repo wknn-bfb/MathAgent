@@ -1,7 +1,14 @@
 from __future__ import annotations
 import os
-os.environ["HF_HUB_OFFLINE"] = "1"
-os.environ["TRANSFORMERS_OFFLINE"] = "1"
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 
 import base64
 import io
@@ -14,6 +21,7 @@ from typing import Generator
 import gradio as gr
 import pandas as pd
 
+import config
 # ── Pipeline 导入 ─────────────────────────────────────────────────────────────
 from graph.pipeline import run_pipeline, run_pipeline_stream
 
@@ -221,10 +229,12 @@ def run_and_update(
             code_md   = _build_code_markdown(sub_list)
             plots     = _safe_get(c_out, "plots", default=[])
             image_b64 = _safe_get(c_out, "image_base64", default="")
-            plot_html = _b64_to_pil_html(image_b64) if image_b64 else (
-                "".join(_b64_to_pil_html(p) for p in plots[:6]) if plots else
-                "<p style='color:#71717a; font-size:13px; text-align:center; padding:30px 0;'>暂无图表数据</p>"
-            )
+            if plots:
+                plot_html = "".join(_b64_to_pil_html(p) for p in plots[:6])
+            elif image_b64:
+                plot_html = _b64_to_pil_html(image_b64)
+            else:
+                plot_html = "<p style='color:#71717a; font-size:13px; text-align:center; padding:30px 0;'>暂无图表数据</p>"
 
             w_out    = _safe_get(state, "writer_result", "output", default={})
             abstract = _safe_get(w_out, "abstract",            default="（空）")
@@ -273,8 +283,13 @@ def _build_code_markdown(sub_list: list[dict]) -> str:
     for item in sub_list:
         q = item.get("sub_q", "?")
         code = item.get("code", "")
-        out  = item.get("output", "")
-        parts.append(f"<div class='code-card'><h3>Question {q}</h3>\n```python\n{code}\n```\n<p class='output-title'>控制台输出：</p>\n<code>{out}</code></div>")
+        out  = item.get("output", "") or item.get("stderr", "")
+        parts.append(
+            f"<div class='code-card'><h3>Question {q}</h3>\n"
+            f"```python\n{code}\n```\n"
+            f"<p class='output-title'>控制台输出：</p>\n"
+            f"<code>{out}</code></div>"
+        )
     return "\n".join(parts)
 
 
@@ -306,11 +321,13 @@ def _build_log(state: dict) -> str:
 
 def _write_export(state: dict) -> str | None:
     content = _export_markdown(state)
-    path = "/tmp/mathagent_writer_output.md"
+    export_dir = Path(config.TMP_DIR) / "exports"
     try:
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(content)
-        return path
+        export_dir.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        path = export_dir / f"mathagent_writer_{ts}.md"
+        path.write_text(content, encoding="utf-8")
+        return str(path)
     except Exception:
         return None
 
@@ -385,17 +402,20 @@ def rerun_from_coder(override_rerun: str, state: dict) -> Generator:
         state = {}
     problem_text = state.get("problem_text", "")
     new_state = dict(state)
+    new_feedback = dict(new_state.get("human_feedback") or {})
     if override_rerun.strip():
-        try:
-            rerun_ids = {int(x.strip()) for x in override_rerun.split(",") if x.strip().isdigit()}
-            sub_res = _safe_get(new_state, "coder_result", "output", "sub_results", default=[])
-            filtered = [r for r in sub_res if r.get("sub_q") not in rerun_ids]
-            new_state.setdefault("coder_result", {})
-            new_state["coder_result"].setdefault("output", {})
-            new_state["coder_result"]["output"]["sub_results"] = filtered
-        except Exception:
-            pass
-    new_state["current_stage"] = "coder_done"
+        rerun_ids = sorted({
+            int(x.strip()) for x in override_rerun.split(",") if x.strip().isdigit()
+        })
+        if rerun_ids:
+            new_feedback["rerun_sub_questions"] = rerun_ids
+        else:
+            new_feedback.pop("rerun_sub_questions", None)
+    else:
+        new_feedback.pop("rerun_sub_questions", None)
+    new_state["human_feedback"] = new_feedback
+    # 回退到 modeler_done，使 pipeline 从 coder_node 重新执行选中（或全部）小问
+    new_state["current_stage"] = "modeler_done"
     yield from run_and_update(problem_text, new_state, initial_state=new_state)
 
 
@@ -738,7 +758,7 @@ def build_app() -> gr.Blocks:
                         txt_abstract         = gr.Textbox(label="Abstract / 摘要",       lines=6,  interactive=False)
                         txt_assumptions      = gr.Textbox(label="Assumptions & Notations / 假设与符号说明", lines=8, interactive=False)
                         txt_result_analysis  = gr.Textbox(label="Results & Discussion / 结果分析与讨论",   lines=10, interactive=False)
-                        file_export = gr.Textbox(visible=False)
+                        file_export = gr.File(label="下载论文草稿 (.md)", interactive=False)
                         btn_copy_paper = gr.Button("Copy Entire Manuscript to Clipboard", variant="secondary")
                         copy_status = gr.HTML("")
 
@@ -828,7 +848,7 @@ def build_app() -> gr.Blocks:
         "## 假设与符号说明\\n" + assumptions,
         "## 结果分析\\n" + result_analysis,
     ].join("\\n\\n");
-    navigator.clipboard.writeText(full).then(() => {
+    return navigator.clipboard.writeText(full).then(() => {
         return '<span style="color:#1a73e8; font-size:13px; margin-top:8px; display:block;">Content copied to clipboard successfully.</span>';
     }).catch(() => {
         return '<span style="color:#d93025; font-size:13px; margin-top:8px; display:block;">Copy failed. Please manually select and copy text.</span>';

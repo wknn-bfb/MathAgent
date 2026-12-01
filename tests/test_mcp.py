@@ -14,7 +14,7 @@ import base64
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).parent.resolve()
+ROOT = Path(__file__).parent.parent.resolve()
 sys.path.insert(0, str(ROOT))
 
 # 直接导入工具函数（跳过 MCP 协议层，直接测逻辑）

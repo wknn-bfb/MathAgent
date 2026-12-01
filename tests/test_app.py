@@ -11,54 +11,56 @@ from __future__ import annotations
 import sys
 import types
 import unittest
+from pathlib import Path
 
-# ── Mock graph.pipeline，避免依赖真实环境 ────────────────────────────────────
-def _install_mocks():
-    # mock pipeline
-    mod = types.ModuleType("graph.pipeline")
-    mod.run_pipeline = lambda *a, **kw: {}
-    mod.GraphState   = dict
-    sys.modules["graph"] = types.ModuleType("graph")
-    sys.modules["graph.pipeline"] = mod
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-    # mock gradio（仅需 update / State / Blocks / Textbox 等）
-    gr_mock = types.ModuleType("gradio")
-    class _MockComponent:
-        def __init__(self, *a, **kw): pass
-    for name in ["Blocks","Textbox","Button","Dataframe","Markdown","JSON",
-                 "HTML","File","Tab","Tabs","Row","Column","Accordion","State"]:
-        setattr(gr_mock, name, _MockComponent)
-    gr_mock.update = lambda **kw: kw
-    sys.modules["gradio"] = gr_mock
-
-    # mock pandas（仅 DataFrame）
-    import importlib
+# ── Mock graph.pipeline，避免依赖真实环境（测试导入后立即恢复 sys.modules）────
+def _import_app_with_mocks():
+    saved_modules = {
+        k: sys.modules.get(k)
+        for k in ("graph", "graph.pipeline", "gradio")
+    }
     try:
-        import pandas  # 真实 pandas 优先
-    except ImportError:
-        pd_mock = types.ModuleType("pandas")
-        class FakeDF:
-            def __init__(self, data=None, columns=None):
-                self._data = data or {}
-                self.columns = columns or []
-            def __getitem__(self, cols): return FakeDF()
-            def rename(self, **kw): return self
-        pd_mock.DataFrame = FakeDF
-        sys.modules["pandas"] = pd_mock
+        mod = types.ModuleType("graph.pipeline")
+        mod.run_pipeline = lambda *a, **kw: {}
+        mod.run_pipeline_stream = lambda *a, **kw: iter(())
+        mod.GraphState = dict
+        graph_pkg = types.ModuleType("graph")
+        graph_pkg.__path__ = [str(ROOT / "graph")]
+        sys.modules["graph"] = graph_pkg
+        sys.modules["graph.pipeline"] = mod
 
-_install_mocks()
+        gr_mock = types.ModuleType("gradio")
+        class _MockComponent:
+            def __init__(self, *a, **kw): pass
+        for name in ["Blocks","Textbox","Button","Dataframe","Markdown","JSON",
+                     "HTML","File","Tab","Tabs","Row","Column","Accordion","State"]:
+            setattr(gr_mock, name, _MockComponent)
+        gr_mock.update = lambda **kw: kw
+        sys.modules["gradio"] = gr_mock
 
-# ── 现在才 import app，让 mock 生效 ─────────────────────────────────────────
-from app import (
-    _progress_html,
-    _safe_get,
-    _list_to_df,
-    _models_to_df,
-    _build_code_markdown,
-    _status_text,
-    _build_log,
-    _export_markdown,
-)
+        sys.modules.pop("app.app", None)
+        import app.app as app_module
+        return app_module
+    finally:
+        for k, orig in saved_modules.items():
+            if orig is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = orig
+
+_app_mod = _import_app_with_mocks()
+_progress_html = _app_mod._progress_html
+_safe_get = _app_mod._safe_get
+_list_to_df = _app_mod._list_to_df
+_models_to_df = _app_mod._models_to_df
+_build_code_markdown = _app_mod._build_code_markdown
+_status_text = _app_mod._status_text
+_build_log = _app_mod._build_log
+_export_markdown = _app_mod._export_markdown
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -70,9 +72,11 @@ class TestProgressHtml(unittest.TestCase):
         # 没有 active 节点（init 尚未到任何 done）
         self.assertNotIn("active", html.split(".step.active")[0] if ".step.active" in html else "")
 
-    def test_analyst_done_shows_done(self):
+    def test_analyst_done_shows_active_and_next_shows_done(self):
         html = _progress_html("analyst_done", False)
-        self.assertIn("done", html)
+        self.assertIn("step active", html)
+        html2 = _progress_html("modeler_done", False)
+        self.assertIn("step done", html2)
 
     def test_needs_review_shows_warning(self):
         html = _progress_html("writer_done", True)
@@ -177,7 +181,7 @@ class TestBuildCodeMarkdown(unittest.TestCase):
 
     def test_single_sub_q(self):
         md = _build_code_markdown([{"sub_q": 1, "code": "x=1", "output": "1"}])
-        self.assertIn("小问 1", md)
+        self.assertIn("Question 1", md)
         self.assertIn("x=1", md)
         self.assertIn("1", md)
 
@@ -187,8 +191,8 @@ class TestBuildCodeMarkdown(unittest.TestCase):
             {"sub_q": 2, "code": "b=2", "output": "ok"},
         ]
         md = _build_code_markdown(items)
-        self.assertIn("小问 1", md)
-        self.assertIn("小问 2", md)
+        self.assertIn("Question 1", md)
+        self.assertIn("Question 2", md)
 
     def test_missing_fields_no_crash(self):
         md = _build_code_markdown([{}])
@@ -200,12 +204,12 @@ class TestStatusText(unittest.TestCase):
     def test_success_message(self):
         state = {"current_stage": "writer_done", "needs_review": False}
         txt = _status_text(state)
-        self.assertIn("✅", txt)
+        self.assertIn("Pipeline 正常", txt)
 
     def test_review_message(self):
         state = {"current_stage": "coder_done", "needs_review": True}
         txt = _status_text(state)
-        self.assertIn("⚠", txt)
+        self.assertIn("异常降级", txt)
 
     def test_unknown_stage(self):
         state = {"current_stage": "???", "needs_review": False}
@@ -223,7 +227,7 @@ class TestBuildLog(unittest.TestCase):
             "analyst_result": {},
         }
         log = _build_log(state)
-        self.assertIn("无错误", log)
+        self.assertIn("No logs or warnings", log)
 
     def test_with_errors(self):
         state = {

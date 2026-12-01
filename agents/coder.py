@@ -11,6 +11,7 @@ agents/coder.py — Coder Agent
 代码执行存在不确定性，需要 Agent 自主判断是否重试、如何修正。
 """
 
+import base64
 import json
 import re
 import sys
@@ -190,26 +191,40 @@ def _extract_numerical_results(messages: list) -> dict:
 
 def _extract_tool_outputs(messages: list) -> dict:
     """
-    从消息历史中提取工具调用的关键输出：
-    - 最后一次成功的 python_executor stdout
-    - 最后一次 plot_generator 的 image_base64 和 plot_description
+    从消息历史中提取工具调用的关键输出与源码：
+    - 最后一次成功的 python_executor 代码与 stdout（若无成功则保留最后一次 stderr）
+    - 最后一次成功的 plot_generator 代码、plot_path（并读取 PNG base64）和 plot_description
     """
-    last_stdout      = ""
-    last_image_b64   = ""
-    last_plot_desc   = ""
-    last_stderr      = ""
+    last_stdout     = ""
+    last_stderr     = ""
+    last_exec_code  = ""
+    last_plot_code  = ""
+    last_plot_path  = ""
+    last_image_b64  = ""
+    last_plot_desc  = ""
+
+    # 建立 tool_call_id -> args 映射，准确对应每次工具调用传入的代码
+    call_args_by_id: dict[str, tuple[str, dict]] = {}
+    for msg in messages:
+        for tc in (getattr(msg, "tool_calls", None) or []):
+            tc_id = tc.get("id")
+            if tc_id:
+                call_args_by_id[tc_id] = (tc.get("name", ""), tc.get("args", {}) or {})
 
     for msg in messages:
-        # ToolMessage 包含工具返回结果
-        if hasattr(msg, 'content') and hasattr(msg, 'name'):
+        if hasattr(msg, "content") and hasattr(msg, "name"):
             try:
                 data = json.loads(msg.content)
             except (json.JSONDecodeError, TypeError):
                 continue
 
-            tool_name = getattr(msg, 'name', '') or ""
+            tool_name = getattr(msg, "name", "") or ""
+            tc_id = getattr(msg, "tool_call_id", "")
+            _, tc_args = call_args_by_id.get(tc_id, ("", {}))
 
             if "python_executor" in tool_name or "stdout" in data:
+                if tc_args.get("code"):
+                    last_exec_code = tc_args["code"]
                 if data.get("success"):
                     last_stdout = data.get("stdout", "")
                 else:
@@ -217,13 +232,21 @@ def _extract_tool_outputs(messages: list) -> dict:
 
             if "plot_generator" in tool_name or "plot_description" in data:
                 if data.get("success"):
+                    if tc_args.get("code"):
+                        last_plot_code = tc_args["code"]
                     last_plot_desc = data.get("plot_description", "")
-                    # 真实 base64 需要从原始 _plot_gen 获取，这里标记一下
-                    last_image_b64 = data.get("image_base64", "")
+                    last_plot_path = data.get("plot_path", "") or last_plot_path
+                    if last_plot_path and Path(last_plot_path).exists():
+                        last_image_b64 = base64.b64encode(
+                            Path(last_plot_path).read_bytes()
+                        ).decode("utf-8")
 
     return {
         "stdout":           last_stdout,
         "stderr":           last_stderr,
+        "code":             last_exec_code,
+        "plot_code":        last_plot_code,
+        "plot_path":        last_plot_path,
         "image_base64":     last_image_b64,
         "plot_description": last_plot_desc,
     }
@@ -289,7 +312,7 @@ def _run_react_step(
 ) -> dict:
     """
     执行单个小问的 ReAct 循环。
-    返回该步骤的工具输出摘要。
+    返回该步骤的代码、工具输出及图表路径摘要。
     """
     _log = lambda msg: print(f"[Coder]  {msg}") if verbose else None
     _log(f"{step_label} ReAct 推理中...")
@@ -307,7 +330,6 @@ def _run_react_step(
         tool_outputs = _extract_tool_outputs(messages)
         num_results  = _extract_numerical_results(messages)
 
-        # 统计工具调用次数
         tool_calls = sum(
             1 for m in messages
             if hasattr(m, 'name') and m.name in
@@ -315,44 +337,34 @@ def _run_react_step(
         )
         _log(f"  完成，工具调用 {tool_calls} 次")
 
-        # 趁 session 还活着，立即补取真实 base64（工具返回给 LLM 时已截断）
-        real_b64, real_desc = "", tool_outputs["plot_description"]
-        for msg in reversed(messages):
-            if hasattr(msg, "tool_calls"):
-                for tc in (msg.tool_calls or []):
-                    if tc.get("name") == "plot_generator":
-                        code = tc.get("args", {}).get("code", "")
-                        if code:
-                            r = _plot_gen(code, session_id)
-                            if r.get("success"):
-                                real_b64  = r.get("image_base64", "")
-                                real_desc = r.get("plot_description", "") or real_desc
-                        break
-            if real_b64:
-                break
-
         return {
-            "success":          bool(tool_outputs["stdout"] or num_results),
-            "stdout":           tool_outputs["stdout"],
-            "stderr":           tool_outputs["stderr"],
-            "image_base64":     real_b64,
-            "plot_description": real_desc,
+            "success":           bool(tool_outputs["stdout"] or num_results),
+            "stdout":            tool_outputs["stdout"],
+            "stderr":            tool_outputs["stderr"],
+            "code":              tool_outputs["code"],
+            "plot_code":         tool_outputs["plot_code"],
+            "plot_path":         tool_outputs["plot_path"],
+            "image_base64":      tool_outputs["image_base64"],
+            "plot_description":  tool_outputs["plot_description"],
             "numerical_results": num_results,
-            "tool_calls":       tool_calls,
-            "messages":         messages,
+            "tool_calls":        tool_calls,
+            "messages":          messages,
         }
 
     except Exception as e:
         _log(f"  ReAct 执行异常：{e}")
         return {
-            "success":          False,
-            "stdout":           "",
-            "stderr":           str(e),
-            "image_base64":     "",
-            "plot_description": "",
+            "success":           False,
+            "stdout":            "",
+            "stderr":            str(e),
+            "code":              "",
+            "plot_code":         "",
+            "plot_path":         "",
+            "image_base64":      "",
+            "plot_description":  "",
             "numerical_results": {},
-            "tool_calls":       0,
-            "messages":         [],
+            "tool_calls":        0,
+            "messages":          [],
         }
 
 
@@ -387,14 +399,18 @@ def run_coder(
     analyst_result: dict,
     modeler_result: dict,
     verbose: bool = True,
+    target_sub_questions: list[int] | None = None,
+    existing_coder_result: dict | None = None,
 ) -> dict:
     """
     运行 Coder Agent。
 
     参数：
-        analyst_result: run_analyst() 的完整返回值
-        modeler_result: run_modeler() 的完整返回值
-        verbose:        是否打印中间步骤日志
+        analyst_result:        run_analyst() 的完整返回值
+        modeler_result:        run_modeler() 的完整返回值
+        verbose:               是否打印中间步骤日志
+        target_sub_questions:  指定重算的小问编号列表（1-based）；为 None 时全量运行
+        existing_coder_result: 局部重算时传入的已有 Coder 结果，未选中的小问将直接复用
 
     返回：
         {
@@ -414,7 +430,13 @@ def run_coder(
         }
     """
     start      = time.time()
-    session_id = str(uuid.uuid4())[:8]
+    prev_out   = (existing_coder_result or {}).get("output", {})
+    prev_subs  = {
+        item.get("sub_q"): item
+        for item in prev_out.get("sub_results", [])
+        if isinstance(item, dict) and item.get("sub_q") is not None
+    }
+    session_id = (existing_coder_result or {}).get("session_id") or str(uuid.uuid4())[:8]
     _log       = lambda msg: print(f"[Coder] {msg}") if verbose else None
 
     analyst_output = analyst_result.get("output", {})
@@ -422,8 +444,10 @@ def run_coder(
 
     objectives = analyst_output.get("objectives", [])
     models     = modeler_output.get("recommended_models", [])
+    target_set = set(target_sub_questions) if target_sub_questions else None
 
-    _log(f"会话 ID：{session_id}，共 {len(objectives)} 个小问")
+    _log(f"会话 ID：{session_id}，共 {len(objectives)} 个小问"
+         + (f"（仅重算：{sorted(target_set)}）" if target_set else ""))
 
     # ── 构建 ReAct Agent ──────────────────────────────────────────
     context = _build_context(analyst_output, modeler_output)
@@ -437,7 +461,34 @@ def run_coder(
     needs_review   = False
 
     for i, objective in enumerate(objectives):
-        step_label = f"[小问 {i+1}/{len(objectives)}]"
+        sub_q_num  = i + 1
+        step_label = f"[小问 {sub_q_num}/{len(objectives)}]"
+
+        if target_set is not None and sub_q_num not in target_set and sub_q_num in prev_subs:
+            prev_item = prev_subs[sub_q_num]
+            _log(f"{step_label} 复用已有结果")
+            plot_path = prev_item.get("plot_path", "")
+            img_b64 = ""
+            if plot_path and Path(plot_path).exists():
+                img_b64 = base64.b64encode(Path(plot_path).read_bytes()).decode("utf-8")
+            step_result = {
+                "success":           prev_item.get("success", True),
+                "stdout":            prev_item.get("output", ""),
+                "stderr":            prev_item.get("stderr", ""),
+                "code":              prev_item.get("code", ""),
+                "plot_code":         prev_item.get("plot_code", ""),
+                "plot_path":         plot_path,
+                "image_base64":      img_b64,
+                "plot_description":  prev_item.get("plot_description", ""),
+                "numerical_results": prev_item.get("numerical_results", {}),
+                "tool_calls":        0,
+                "messages":          [],
+            }
+            step_results.append(step_result)
+            if not step_result["success"]:
+                needs_review = True
+            continue
+
         _log(f"{step_label} {objective[:50]}")
 
         # 找对应的推荐模型（按序号匹配，超出范围取最后一个）
@@ -453,8 +504,9 @@ def run_coder(
             _log(f"  ⚠️  {step_label} 执行结果可能不完整")
             needs_review = True
 
-    # ── 汇总数值结果 ──────────────────────────────────────────────
+    # ── 汇总数值结果与 sub_results（对齐前端展示契约）────────────────
     all_numerical = {}
+    sub_results   = []
     for i, (obj, step) in enumerate(zip(objectives, step_results), 1):
         key = f"q{i}"
         all_numerical[key] = {
@@ -462,19 +514,36 @@ def run_coder(
             "result":    step.get("numerical_results", {}),
             "stdout":    step.get("stdout", "")[:300],
         }
+        full_code = step.get("code", "")
+        if step.get("plot_code"):
+            full_code = (
+                f"{full_code}\n\n# ── 绘图代码 ──\n{step['plot_code']}"
+                if full_code else step["plot_code"]
+            )
+        sub_results.append({
+            "sub_q":            i,
+            "objective":        obj,
+            "code":             full_code,
+            "output":           step.get("stdout", ""),
+            "stderr":           step.get("stderr", ""),
+            "success":          step.get("success", False),
+            "plot_path":        step.get("plot_path", ""),
+            "plot_description": step.get("plot_description", ""),
+            "numerical_results": step.get("numerical_results", {}),
+        })
 
-    # ── 收集所有小问的图表（已在 _run_react_step 内即时捕获）──────────
+    # ── 收集所有小问的图表（已在 _run_react_step 从 TMP_DIR 磁盘读取）────
     _log("汇总图表数据...")
     plots     = [s["image_base64"] for s in step_results if s.get("image_base64")]
     plot_desc = next((s["plot_description"] for s in reversed(step_results)
                       if s.get("plot_description")), "")
 
-    # 兼容旧字段：image_base64 取第一张（向后兼容 app.py 单图分支）
+    # 兼容旧字段：image_base64 取第一张
     image_b64 = plots[0] if plots else ""
 
-    # 兜底：若即时捕获全部失败，退回原有重执行逻辑
+    # 兜底：若磁盘读取未命中且消息里有绘图代码，再回退重执行获取
     if not plots:
-        _log("即时捕获无图，退回重执行获取...")
+        _log("未发现磁盘图表，尝试重执行兜底...")
         image_b64, plot_desc_fb = _get_real_image_b64(step_results, session_id)
         if image_b64:
             plots     = [image_b64]
@@ -497,6 +566,7 @@ def run_coder(
         "agent": "Coder",
         "stage": "code_execution",
         "output": {
+            "sub_results":        sub_results,
             "numerical_results":  all_numerical,
             "numerical_analysis": numerical_analysis,
             "plot_description":   plot_desc,

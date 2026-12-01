@@ -130,13 +130,27 @@ def coder_node(state: GraphState) -> GraphState:
     from agents.coder import run_coder  # type: ignore
 
     analyst_result = _ensure_dict(state.get("analyst_result"))
-    modeler_result  = _ensure_dict(state.get("modeler_result"))
-    result, err = _safe_run(
-        "Coder",
-        run_coder,
-        analyst_result,
-        modeler_result,
-    )
+    modeler_result = _ensure_dict(state.get("modeler_result"))
+    feedback       = state.get("human_feedback") or {}
+    rerun_targets  = feedback.get("rerun_sub_questions")
+
+    if rerun_targets:
+        existing_coder = _ensure_dict(state.get("coder_result"))
+        result, err = _safe_run(
+            "Coder",
+            run_coder,
+            analyst_result,
+            modeler_result,
+            target_sub_questions=rerun_targets,
+            existing_coder_result=existing_coder,
+        )
+    else:
+        result, err = _safe_run(
+            "Coder",
+            run_coder,
+            analyst_result,
+            modeler_result,
+        )
 
     new_error_log = list(state.get("error_log") or [])
     if err:

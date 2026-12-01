@@ -70,23 +70,38 @@ MOCK_WRITER_RESULT = {
 
 
 def _make_agent_module(name: str, return_value: dict) -> types.ModuleType:
-    """创建一个只有 run_{name} 函数的假模块"""
+    """创建一个包含 run_{name} 函数的假模块"""
     mod = types.ModuleType(f"agents.{name}")
     mock_fn = MagicMock(return_value=return_value)
     setattr(mod, f"run_{name}", mock_fn)
+    if name == "writer":
+        setattr(mod, "build_writer_context", MagicMock(return_value={}))
     return mod
 
 
+_SAVED_AGENT_MODULES: dict[str, types.ModuleType | None] = {}
+
+
 def _install_mock_agents() -> None:
-    sys.modules["agents.analyst"] = _make_agent_module("analyst", MOCK_ANALYST_RESULT)
-    sys.modules["agents.modeler"] = _make_agent_module("modeler", MOCK_MODELER_RESULT)
-    sys.modules["agents.coder"]   = _make_agent_module("coder",   MOCK_CODER_RESULT)
-    sys.modules["agents.writer"]  = _make_agent_module("writer",  MOCK_WRITER_RESULT)
+    for name, val in [
+        ("analyst", MOCK_ANALYST_RESULT),
+        ("modeler", MOCK_MODELER_RESULT),
+        ("coder",   MOCK_CODER_RESULT),
+        ("writer",  MOCK_WRITER_RESULT),
+    ]:
+        key = f"agents.{name}"
+        if key not in _SAVED_AGENT_MODULES:
+            _SAVED_AGENT_MODULES[key] = sys.modules.get(key)
+        sys.modules[key] = _make_agent_module(name, val)
 
 
 def _uninstall_mock_agents() -> None:
     for key in ["agents.analyst", "agents.modeler", "agents.coder", "agents.writer"]:
-        sys.modules.pop(key, None)
+        orig = _SAVED_AGENT_MODULES.pop(key, None)
+        if orig is None:
+            sys.modules.pop(key, None)
+        else:
+            sys.modules[key] = orig
 
 
 # ────────────────────────────────────────────────────────────────────────────
@@ -152,6 +167,8 @@ class TestPipelineDegradation(unittest.TestCase):
         def _boom(*args, **kwargs):
             raise RuntimeError(f"Mock failure in {failing_agent}")
         setattr(fail_mod, f"run_{failing_agent}", _boom)
+        if failing_agent == "writer":
+            setattr(fail_mod, "build_writer_context", MagicMock(return_value={}))
         sys.modules[f"agents.{failing_agent}"] = fail_mod
 
         # 重新导入 pipeline（清除缓存确保 mock 生效）
@@ -200,6 +217,8 @@ class TestPipelineDegradation(unittest.TestCase):
             def _boom(*a, **kw):
                 raise RuntimeError("all fail")
             setattr(fail_mod, f"run_{agent}", _boom)
+            if agent == "writer":
+                setattr(fail_mod, "build_writer_context", MagicMock(return_value={}))
             sys.modules[f"agents.{agent}"] = fail_mod
 
         sys.modules.pop("graph.pipeline", None)
