@@ -65,8 +65,10 @@ export interface SubQuestionResult {
   success?: boolean;
   verified?: boolean;
   verification_note?: string;
+  constraint_checks?: Array<{ label: string; passed: boolean }>;
   plot_path?: string;
   plot_description?: string;
+  image_base64?: string;
   numerical_results?: Record<string, unknown>;
 }
 

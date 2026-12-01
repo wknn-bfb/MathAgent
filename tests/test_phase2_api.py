@@ -435,6 +435,74 @@ class TestPhase2API(unittest.TestCase):
             release.set()
             fast_mgr.wait_for(sid, timeout=2.0)
 
+    def test_coder_direct_sandbox_execute_and_constraint_checks(self):
+        s_res = self.client.post(
+            "/api/sessions",
+            json={"title": "沙箱微调", "problem_text": "求最大值"},
+        )
+        sid = s_res.json()["session"]["id"]
+
+        # Seed existing coder_result in session state
+        self.store.update_session(
+            sid,
+            state={
+                **s_res.json()["session"]["state"],
+                "current_stage": "coder_done",
+                "coder_result": {
+                    "agent": "Coder",
+                    "output": {
+                        "sub_results": [
+                            {
+                                "sub_q": 1,
+                                "objective": "最大化 Z",
+                                "code": "print('old')",
+                                "output": "old",
+                                "success": True,
+                                "verified": True,
+                            }
+                        ],
+                        "numerical_results": {"q1": {"stdout": "old"}},
+                    },
+                },
+            },
+        )
+
+        # 1. Valid code with passing [校验] lines runs in real MCP sandbox without LLM
+        res_ok = self.client.post(
+            f"/api/sessions/{sid}/coder/execute",
+            json={
+                "sub_q": 1,
+                "code": (
+                    "z = 1350\n"
+                    "print('Z =', z)\n"
+                    "print('[校验] 钢材约束 120 <= 120: 满足')\n"
+                    "print('[校验] 工时约束 96 <= 100: 满足')\n"
+                ),
+            },
+        )
+        self.assertEqual(res_ok.status_code, 200)
+        sub_ok = res_ok.json()["sub_result"]
+        self.assertTrue(sub_ok["verified"])
+        self.assertEqual(len(sub_ok["constraint_checks"]), 2)
+        self.assertTrue(all(c["passed"] for c in sub_ok["constraint_checks"]))
+
+        # 2. Code reporting a failing [校验] constraint violation triggers needs_review
+        res_fail = self.client.post(
+            f"/api/sessions/{sid}/coder/execute",
+            json={
+                "sub_q": 1,
+                "code": (
+                    "print('Z = 2000')\n"
+                    "print('[校验] 钢材约束 150 <= 120: 不满足，超限')\n"
+                ),
+            },
+        )
+        self.assertEqual(res_fail.status_code, 200)
+        sub_fail = res_fail.json()["sub_result"]
+        self.assertFalse(sub_fail["verified"])
+        self.assertFalse(sub_fail["constraint_checks"][0]["passed"])
+        self.assertTrue(res_fail.json()["session"]["needs_review"])
+
 
 if __name__ == "__main__":
     unittest.main()

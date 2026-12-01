@@ -208,6 +208,18 @@ export async function exportSessionBundle(
   });
 }
 
+export async function executeCoderCode(
+  sessionId: string,
+  subQ: number,
+  code: string,
+): Promise<{ session: Session }> {
+  return requestJson(`/api/sessions/${encodeURIComponent(sessionId)}/coder/execute`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ sub_q: subQ, code }),
+  });
+}
+
 export function resolveSseUrl(sessionId: string): string {
   if (typeof window !== "undefined" && window.location.port === "3000") {
     return `${window.location.protocol}//${window.location.hostname}:8000/api/sessions/${encodeURIComponent(

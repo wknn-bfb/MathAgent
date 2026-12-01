@@ -16,6 +16,7 @@ import {
   createSession,
   createSessionFromPreset,
   deleteSession,
+  executeCoderCode,
   exportSessionBundle,
   fetchPresets,
   fetchSession,
@@ -493,6 +494,15 @@ export default function HomePage() {
                   rerun_sub_questions: subIndices,
                   coder_note: coderNote,
                 });
+              }}
+              onExecuteSandboxCode={async (subQ: number, code: string) => {
+                setErrorBanner(null);
+                try {
+                  const res = await executeCoderCode(currentSession.id, subQ, code);
+                  setCurrentSession(res.session);
+                } catch (err) {
+                  setErrorBanner(err instanceof Error ? err.message : "沙箱执行失败");
+                }
               }}
               onContinueToWriter={async (writerNote: string) => {
                 await triggerResume("coder_done", undefined, { writer_note: writerNote });

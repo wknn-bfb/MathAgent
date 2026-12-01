@@ -103,6 +103,11 @@ class ManuscriptUpdateRequest(BaseModel):
     result_analysis: str | None = None
 
 
+class CoderExecuteRequest(BaseModel):
+    sub_q: int = Field(ge=1)
+    code: str
+
+
 # ── State Merge Helpers ──────────────────────────────────────────────────────
 
 def _merge_override_state(base_state: dict[str, Any], override: dict[str, Any] | None) -> dict[str, Any]:
@@ -621,6 +626,89 @@ def create_app(
                 "X-Accel-Buffering": "no",
             },
         )
+
+    # ── Coder Direct Sandbox Execution (No LLM) ──────────────────────────────
+
+    @app.post("/api/sessions/{session_id}/coder/execute")
+    def api_execute_coder_code(
+        session_id: str, req: CoderExecuteRequest
+    ) -> dict[str, Any]:
+        session = session_store.get_session(session_id)
+        if not session:
+            raise HTTPException(status_code=404, detail="会话不存在")
+        if manager.is_running(session_id):
+            raise HTTPException(status_code=409, detail="任务正在运行中，请先等待完成或中止")
+
+        from agents.coder import execute_custom_subquestion_code
+
+        st = dict(session["state"])
+        coder_res = dict(st.get("coder_result") or {})
+        c_out = dict(coder_res.get("output") or {})
+        sub_results = list(c_out.get("sub_results") or [])
+
+        idx = next(
+            (i for i, item in enumerate(sub_results) if isinstance(item, dict) and item.get("sub_q") == req.sub_q),
+            None,
+        )
+        if idx is None:
+            raise HTTPException(status_code=404, detail=f"未找到小问 {req.sub_q}")
+
+        prev_item = dict(sub_results[idx])
+        has_data = bool(st.get("data_files"))
+        updated_sub = execute_custom_subquestion_code(
+            session_id=session_id,
+            sub_q=req.sub_q,
+            full_code=req.code,
+            objective=prev_item.get("objective", ""),
+            existing_sub=prev_item,
+            has_data=has_data,
+        )
+        sub_results[idx] = updated_sub
+
+        # Re-aggregate numerical_results, plots and needs_review cleanly
+        num_results = dict(c_out.get("numerical_results") or {})
+        num_results[f"q{req.sub_q}"] = {
+            "objective": updated_sub.get("objective", "")[:60],
+            "result": updated_sub.get("numerical_results", {}),
+            "stdout": (updated_sub.get("output") or "")[:300],
+        }
+        plots = [
+            s["image_base64"]
+            for s in sub_results
+            if isinstance(s, dict) and s.get("image_base64")
+        ]
+        if not plots and c_out.get("plots") and not updated_sub.get("image_base64"):
+            plots = list(c_out.get("plots") or [])
+
+        c_out["sub_results"] = sub_results
+        c_out["numerical_results"] = num_results
+        if plots:
+            c_out["plots"] = plots
+            c_out["image_base64"] = plots[0]
+        if updated_sub.get("plot_description"):
+            c_out["plot_description"] = updated_sub["plot_description"]
+        c_out["needs_review"] = any(
+            isinstance(s, dict) and not s.get("verified", s.get("success", False))
+            for s in sub_results
+        )
+
+        coder_res["agent"] = coder_res.get("agent", "Coder")
+        coder_res["stage"] = coder_res.get("stage", "code_execution")
+        coder_res["output"] = c_out
+        coder_res["session_id"] = session_id
+        st["coder_result"] = coder_res
+        st["needs_review"] = bool(c_out["needs_review"])
+
+        session_store.append_log(
+            session_id,
+            f"[Coder] [小问 {req.sub_q}] 本地代码微调沙箱重跑{'通过' if updated_sub.get('verified') else '完成（需复核）'}",
+        )
+        updated = session_store.update_session(
+            session_id,
+            state=st,
+            needs_review=st["needs_review"],
+        )
+        return {"session": updated, "sub_result": updated_sub}
 
     # ── Manuscript Edit & Deliverable Bundle Export ──────────────────────────
 

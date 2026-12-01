@@ -9,38 +9,54 @@ import {
   Copy,
   Download,
   Image as ImageIcon,
+  Loader2,
   Maximize2,
+  Play,
   RotateCcw,
   StepForward,
   TerminalSquare,
+  Undo2,
   X,
+  XCircle,
 } from "lucide-react";
 import type { Session } from "@/types/mathagent";
 
 interface CoderViewProps {
   session: Session;
   busy: boolean;
+  demoMode?: boolean;
   onRerunSubquestions: (subIndices: number[], coderNote: string) => Promise<void>;
+  onExecuteSandboxCode: (subQ: number, code: string) => Promise<void>;
   onContinueToWriter: (writerNote: string) => Promise<void>;
 }
 
 export default function CoderView({
   session,
   busy,
+  demoMode = false,
   onRerunSubquestions,
+  onExecuteSandboxCode,
   onContinueToWriter,
 }: CoderViewProps) {
   const rawOutput = session.state?.coder_result?.output;
   const [viewModeMap, setViewModeMap] = useState<Record<number, "code" | "output">>({});
+  const [draftCodeMap, setDraftCodeMap] = useState<Record<number, string>>({});
+  const [executingSubQ, setExecutingSubQ] = useState<number | null>(null);
   const [copiedId, setCopiedId] = useState<number | null>(null);
   const [coderNote, setCoderNote] = useState("");
   const [writerNote, setWriterNote] = useState("");
   const [zoomedImg, setZoomedImg] = useState<string | null>(null);
 
   useEffect(() => {
+    const subs = session.state?.coder_result?.output?.sub_results || [];
+    const nextCodes: Record<number, string> = {};
+    subs.forEach((s) => {
+      nextCodes[s.sub_q] = s.code || "";
+    });
+    setDraftCodeMap(nextCodes);
     setCoderNote(session.state?.human_feedback?.coder_note || "");
     setWriterNote(session.state?.human_feedback?.writer_note || "");
-  }, [session.id, session.state?.human_feedback]);
+  }, [session.id, session.state?.coder_result, session.state?.human_feedback]);
 
   if (!rawOutput) {
     return (
@@ -64,13 +80,24 @@ export default function CoderView({
     setTimeout(() => setCopiedId(null), 1500);
   };
 
+  const runCustomCode = async (subQ: number) => {
+    const code = draftCodeMap[subQ] ?? "";
+    setExecutingSubQ(subQ);
+    try {
+      await onExecuteSandboxCode(subQ, code);
+      setViewModeMap((p) => ({ ...p, [subQ]: "output" }));
+    } finally {
+      setExecutingSubQ(null);
+    }
+  };
+
   return (
     <div className="mx-auto max-w-5xl space-y-5">
       {/* Header Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-5 py-3.5 shadow-xs">
         <div>
           <div className="flex items-center gap-2">
-            <h2 className="text-sm font-bold text-slate-900">阶段 3：Python 沙箱求解与自检验证</h2>
+            <h2 className="text-sm font-bold text-slate-900">阶段 3：Python 沙箱求解与约束验算</h2>
             {rawOutput.needs_review ? (
               <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2.5 py-0.5 text-[11px] font-medium text-amber-800">
                 <AlertTriangle className="h-3 w-3" />
@@ -83,13 +110,15 @@ export default function CoderView({
               </span>
             )}
           </div>
-          <p className="mt-0.5 text-xs text-slate-500">{rawOutput.code_summary || "已汇总数值求解结果"}</p>
+          <p className="mt-0.5 text-xs text-slate-500">
+            {rawOutput.code_summary || "已汇总数值求解结果"} · 支持切换到「代码」直接修改并免 LLM 秒级原地重跑
+          </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || demoMode}
             onClick={() => onRerunSubquestions([], coderNote)}
             className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-50"
           >
@@ -98,7 +127,7 @@ export default function CoderView({
           </button>
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || demoMode}
             onClick={() => onContinueToWriter(writerNote)}
             className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
           >
@@ -123,6 +152,11 @@ export default function CoderView({
         {subResults.map((sub) => {
           const mode = viewModeMap[sub.sub_q] || "output";
           const passed = sub.verified ?? sub.success;
+          const draftCode = draftCodeMap[sub.sub_q] ?? sub.code ?? "";
+          const isDirty = draftCode !== (sub.code || "");
+          const isExecThis = executingSubQ === sub.sub_q;
+          const checks = sub.constraint_checks || [];
+
           return (
             <div
               key={sub.sub_q}
@@ -145,7 +179,7 @@ export default function CoderView({
                   </div>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <span
                     className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
                       passed ? "bg-emerald-50 text-emerald-700" : "bg-rose-50 text-rose-700"
@@ -173,39 +207,102 @@ export default function CoderView({
                       }`}
                     >
                       <Code2 className="h-3 w-3" />
-                      代码
+                      代码{isDirty ? " *" : ""}
                     </button>
                   </div>
 
                   <button
                     type="button"
-                    disabled={busy}
+                    disabled={busy || demoMode || isExecThis}
+                    onClick={() => runCustomCode(sub.sub_q)}
+                    title="直接在隔离沙箱执行上方代码（不调用 LLM）"
+                    className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+                  >
+                    {isExecThis ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Play className="h-3 w-3 fill-current" />
+                    )}
+                    沙箱运行
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={busy || demoMode}
                     onClick={() => onRerunSubquestions([sub.sub_q], coderNote)}
                     className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
                   >
                     <RotateCcw className="h-3 w-3" />
-                    重跑小问 {sub.sub_q}
+                    AI 重写
                   </button>
                 </div>
               </div>
 
+              {/* Constraint Verification Checklist */}
+              {checks.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 border-b border-slate-100 bg-slate-50/40 px-4 py-2">
+                  <span className="text-[11px] font-medium text-slate-500">约束验算：</span>
+                  {checks.map((c, ci) => (
+                    <span
+                      key={ci}
+                      className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] ${
+                        c.passed
+                          ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200"
+                          : "bg-rose-50 text-rose-700 ring-1 ring-rose-200"
+                      }`}
+                    >
+                      {c.passed ? (
+                        <CheckCircle2 className="h-3 w-3" />
+                      ) : (
+                        <XCircle className="h-3 w-3" />
+                      )}
+                      {c.label}
+                    </span>
+                  ))}
+                </div>
+              )}
+
               {mode === "code" ? (
-                <div className="relative bg-slate-950 p-4">
-                  <button
-                    type="button"
-                    onClick={() => copyCode(sub.sub_q, sub.code || "")}
-                    className="absolute right-3 top-3 inline-flex items-center gap-1 rounded bg-slate-800 px-2 py-1 text-[11px] text-slate-200 hover:bg-slate-700"
-                  >
-                    {copiedId === sub.sub_q ? (
-                      <Check className="h-3 w-3 text-emerald-400" />
-                    ) : (
-                      <Copy className="h-3 w-3" />
-                    )}
-                    复制代码
-                  </button>
-                  <pre className="max-h-96 overflow-auto font-mono text-xs leading-relaxed text-slate-100">
-                    {sub.code || "# 无可执行代码记录"}
-                  </pre>
+                <div className="bg-slate-950 p-3">
+                  <div className="mb-2 flex items-center justify-between text-[11px] text-slate-400">
+                    <span>可直接在下方微调 Python 求解/绘图脚本，点击右上角「沙箱运行」即时刷新结果</span>
+                    <div className="flex items-center gap-2">
+                      {isDirty && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setDraftCodeMap((p) => ({ ...p, [sub.sub_q]: sub.code || "" }))
+                          }
+                          className="inline-flex items-center gap-1 rounded bg-slate-800 px-2 py-1 text-slate-200 hover:bg-slate-700"
+                        >
+                          <Undo2 className="h-3 w-3" />
+                          还原
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => copyCode(sub.sub_q, draftCode)}
+                        className="inline-flex items-center gap-1 rounded bg-slate-800 px-2 py-1 text-slate-200 hover:bg-slate-700"
+                      >
+                        {copiedId === sub.sub_q ? (
+                          <Check className="h-3 w-3 text-emerald-400" />
+                        ) : (
+                          <Copy className="h-3 w-3" />
+                        )}
+                        复制代码
+                      </button>
+                    </div>
+                  </div>
+                  <textarea
+                    value={draftCode}
+                    readOnly={demoMode}
+                    spellCheck={false}
+                    onChange={(e) =>
+                      setDraftCodeMap((p) => ({ ...p, [sub.sub_q]: e.target.value }))
+                    }
+                    rows={14}
+                    className="w-full resize-y rounded-lg border border-slate-800 bg-slate-900 p-3 font-mono text-xs leading-relaxed text-slate-100 focus:border-indigo-500 focus:outline-none"
+                  />
                 </div>
               ) : (
                 <div className="space-y-2 p-4">
@@ -286,7 +383,7 @@ export default function CoderView({
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <div>
             <label className="mb-1 block text-xs font-medium text-slate-700">
-              代码修正建议（重跑指定小问时生效）
+              AI 重写指导建议（点击「AI 重写」时生效）
             </label>
             <input
               type="text"

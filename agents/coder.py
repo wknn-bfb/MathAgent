@@ -213,12 +213,38 @@ def _build_task_prompt(
    {{"result_summary": "用一句话描述数值结论", "key_values": {{"指标名": 数值}}}}"""
 
 
+def _extract_constraint_checks(stdout: str) -> list[dict]:
+    """从 stdout 中提取以 [校验]/[验证]/[约束]/[check]/[constraint] 开头的约束验算项"""
+    if not stdout:
+        return []
+    checks: list[dict] = []
+    fail_re = re.compile(r"(?:不满足|未满足|超限|违背|失败|fail|violated|invalid|false)", re.IGNORECASE)
+    ok_re = re.compile(r"(?:满足|通过|ok|pass|valid|true|正常)", re.IGNORECASE)
+    for raw in stdout.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if re.search(r"\[(?:校验|验证|约束|check|constraint)\]", line, re.IGNORECASE):
+            label = re.sub(
+                r"^\[(?:校验|验证|约束|check|constraint)\]\s*[:：]?\s*",
+                "",
+                line,
+                flags=re.IGNORECASE,
+            ).strip()
+            has_fail = bool(fail_re.search(label)) and not bool(
+                re.search(r"无\s*(?:违背|超限|异常|fail)", label, re.IGNORECASE)
+            )
+            passed = (not has_fail) or bool(ok_re.search(label) and not has_fail)
+            checks.append({"label": label or line, "passed": passed})
+    return checks
+
+
 def _verify_step_programmatic(step_result: dict, has_data: bool = False) -> tuple[bool, str]:
     """
     对单个小问的求解结果做程序化合理性校验（Critic）：
       1. 必须成功产出 stdout 或结构化数值结论
       2. stdout / 结论中不得出现 NaN / Inf / Traceback
-      3. stdout 中应包含至少一个有效数值
+      3. stdout 中应包含至少一个有效数值，且 [校验] 行不得出现不满足/超限
       4. 若提供数据附件，检查代码是否实际访问了 DATA_DIR / DATA_FILES / 文件读取 API
     """
     stdout = (step_result.get("stdout") or "").strip()
@@ -246,6 +272,11 @@ def _verify_step_programmatic(step_result: dict, has_data: bool = False) -> tupl
     if re.search(r"(?:^|[:=,\[\(\s])-?(?:nan|inf)(?:[,\]\)\s]|$)", cleaned_check, re.IGNORECASE | re.MULTILINE):
         return False, "输出包含 NaN / Inf，需检查数值稳定性"
 
+    checks = _extract_constraint_checks(stdout)
+    failed_checks = [c["label"] for c in checks if not c["passed"]]
+    if failed_checks:
+        return False, f"约束验算未通过：{failed_checks[0][:100]}"
+
     if not re.search(r"\d", combined):
         return False, "输出中未包含任何具体数值"
 
@@ -257,6 +288,8 @@ def _verify_step_programmatic(step_result: dict, has_data: bool = False) -> tupl
         if not used_io:
             return False, "题目附带了真实数据文件，但代码中未读取 DATA_DIR/DATA_FILES 中的数据"
 
+    if checks:
+        return True, f"通过数值与约束校验（{len(checks)} 项验算全通过）"
     return True, "通过数值与约束基本校验"
 
 
@@ -766,6 +799,7 @@ def run_coder(
                     f"{full_code}\n\n# ── 绘图代码 ──\n{step['plot_code']}"
                     if full_code else step["plot_code"]
                 )
+            checks = _extract_constraint_checks(step.get("stdout", ""))
             sub_results.append({
                 "sub_q":             i,
                 "objective":         obj,
@@ -775,8 +809,10 @@ def run_coder(
                 "success":           step.get("success", False),
                 "verified":          step.get("verified", step.get("success", False)),
                 "verification_note": step.get("verification_note", ""),
+                "constraint_checks": checks,
                 "plot_path":         step.get("plot_path", ""),
                 "plot_description":  step.get("plot_description", ""),
+                "image_base64":      step.get("image_base64", ""),
                 "numerical_results": step.get("numerical_results", {}),
             })
 
@@ -841,3 +877,81 @@ def cleanup_coder_session(coder_result: dict):
     session_id = coder_result.get("session_id", "")
     if session_id:
         cleanup_session(session_id)
+
+
+def execute_custom_subquestion_code(
+    session_id: str,
+    sub_q: int,
+    full_code: str,
+    objective: str = "",
+    existing_sub: dict | None = None,
+    has_data: bool = False,
+) -> dict:
+    """
+    免 LLM 直接在 MCP 安全沙箱执行用户微调后的单小问 Python / 绘图代码，
+    自动解析约束验算状态并更新图表。
+    """
+    marker = "# ── 绘图代码 ──"
+    if marker in full_code:
+        solve_part, plot_part = full_code.split(marker, 1)
+    else:
+        solve_part, plot_part = full_code, ""
+
+    exec_stdout = ""
+    exec_stderr = ""
+    exec_success = True
+
+    if solve_part.strip():
+        py_res = _py_exec(solve_part.strip(), session_id=session_id)
+        exec_stdout = py_res.get("stdout", "")
+        exec_stderr = py_res.get("stderr", "")
+        exec_success = bool(py_res.get("success"))
+
+    prev = existing_sub or {}
+    plot_path = prev.get("plot_path", "")
+    plot_desc = prev.get("plot_description", "")
+    image_b64 = prev.get("image_base64", "")
+
+    # If dedicated plot section exists OR single script draws with plt without marker, refresh PNG
+    should_plot = bool(plot_part.strip()) or (
+        exec_success and ("plt." in full_code or "matplotlib" in full_code)
+    )
+    if should_plot and exec_success:
+        plot_src = (plot_part.strip() or solve_part.strip())
+        # Strip interactive plt.show() which can interfere in headless Agg capture
+        plot_src = re.sub(r"plt\.show\s*\(\s*\)", "", plot_src)
+        plot_res = _plot_gen(plot_src, session_id=session_id)
+        if plot_res.get("success"):
+            image_b64 = plot_res.get("image_base64", "") or image_b64
+            plot_path = plot_res.get("plot_path", "") or plot_path
+            plot_desc = plot_res.get("plot_description", "") or plot_desc
+        elif plot_part.strip():
+            exec_success = False
+            plot_err = plot_res.get("stderr", "")
+            exec_stderr = f"{exec_stderr}\n[Plot Error] {plot_err}".strip()
+
+    step_probe = {
+        "success": exec_success,
+        "stdout": exec_stdout,
+        "stderr": exec_stderr,
+        "code": full_code,
+        "numerical_results": prev.get("numerical_results", {}),
+    }
+    verified, verify_note = _verify_step_programmatic(step_probe, has_data=has_data)
+    checks = _extract_constraint_checks(exec_stdout)
+
+    return {
+        "sub_q":             sub_q,
+        "objective":         objective or prev.get("objective", f"小问 {sub_q}"),
+        "code":              full_code,
+        "output":            exec_stdout,
+        "stderr":            exec_stderr,
+        "success":           exec_success,
+        "verified":          verified,
+        "verification_note": verify_note,
+        "constraint_checks": checks,
+        "plot_path":         plot_path,
+        "plot_description":  plot_desc,
+        "image_base64":      image_b64,
+        "numerical_results": prev.get("numerical_results", {}),
+    }
