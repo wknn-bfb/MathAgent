@@ -503,6 +503,31 @@ class TestPhase2API(unittest.TestCase):
         self.assertFalse(sub_fail["constraint_checks"][0]["passed"])
         self.assertTrue(res_fail.json()["session"]["needs_review"])
 
+    def test_zero_config_demos_and_mcm_booktabs_export(self):
+        res = self.client.get("/api/demos")
+        self.assertEqual(res.status_code, 200)
+        demos = res.json()["demos"]
+        keys = {d["demo_key"] for d in demos}
+        self.assertIn("demo_cumcm_2023a", keys)
+        self.assertIn("demo_mcm_coldchain", keys)
+
+        # Create completed MCM demo session without LLM keys and export zip directly
+        s_res = self.client.post("/api/demos/demo_mcm_coldchain/session")
+        self.assertEqual(s_res.status_code, 200)
+        sess = s_res.json()["session"]
+        self.assertEqual(sess["status"], "completed")
+        self.assertEqual(sess["state"]["contest_mode"], "mcm")
+
+        exp_res = self.client.post(f"/api/sessions/{sess['id']}/export")
+        self.assertEqual(exp_res.status_code, 200)
+        dl_res = self.client.get(exp_res.json()["download_url"])
+        self.assertEqual(dl_res.status_code, 200)
+        with zipfile.ZipFile(io.BytesIO(dl_res.content), "r") as zf:
+            tex = zf.read("paper.tex").decode("utf-8")
+            self.assertIn("\\documentclass[12pt,letterpaper]{article}", tex)
+            self.assertIn("\\toprule", tex)
+            self.assertIn("\\bottomrule", tex)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -218,6 +218,18 @@ def _build_image_message(images_b64: str | list[str], text_content: str) -> list
 
 # ── 三个片段生成函数 ──────────────────────────────────────────────────────────
 
+def _mcm_directive(writer_context: dict) -> str:
+    if (writer_context.get("contest_mode") or "").lower() != "mcm":
+        return ""
+    return (
+        "\n\n[LANGUAGE & STYLE OVERRIDE — MCM/ICM ENGLISH PAPER]\n"
+        "Write the ENTIRE output strictly in formal, concise American English matching "
+        "MCM/ICM Outstanding/Meritorious Winner paper style. Translate any Chinese variable "
+        "descriptions or model names into natural mathematical English. Do NOT output Chinese prose. "
+        "Use Markdown tables (e.g. `| Symbol | Definition | Unit |`) and LaTeX math (`$...$` / `$$...$$`)."
+    )
+
+
 def _generate_abstract(
     writer_context: dict,
     llm,
@@ -251,7 +263,7 @@ def _generate_abstract(
         model_names     = model_names or "各推荐模型",
         key_numbers     = key_numbers,
         constraints_met = constraints_met,
-    )
+    ) + _mcm_directive(writer_context)
 
     try:
         if is_multimodal and plots:
@@ -326,7 +338,7 @@ def _generate_assumptions(
         return "（无建模假设）"
 
     prompt = ChatPromptTemplate.from_messages([
-        ("system", ASSUMPTION_SYSTEM),
+        ("system", ASSUMPTION_SYSTEM + _mcm_directive(writer_context)),
         ("human",  ASSUMPTION_HUMAN),
     ])
     chain = prompt | llm | StrOutputParser()
@@ -381,7 +393,7 @@ def _generate_result_analysis(
             human_content = _build_image_message(plots, text_part)
             from langchain_core.messages import HumanMessage, SystemMessage
             messages = [
-                SystemMessage(content=RESULT_SYSTEM),
+                SystemMessage(content=RESULT_SYSTEM + _mcm_directive(writer_context)),
                 HumanMessage(content=human_content),
             ]
             response = llm.invoke(messages)
@@ -390,7 +402,7 @@ def _generate_result_analysis(
         else:
             _log("  使用文本模式")
             prompt = ChatPromptTemplate.from_messages([
-                ("system", RESULT_SYSTEM),
+                ("system", RESULT_SYSTEM + _mcm_directive(writer_context)),
                 ("human",  RESULT_HUMAN_TEXT),
             ])
             chain = prompt | llm | StrOutputParser()
@@ -412,7 +424,7 @@ def _generate_problem_restatement(
 ) -> str:
     """生成问题重述与分析章节"""
     prompt = ChatPromptTemplate.from_messages([
-        ("system", PROBLEM_RESTATEMENT_SYSTEM),
+        ("system", PROBLEM_RESTATEMENT_SYSTEM + _mcm_directive(writer_context)),
         ("human",  PROBLEM_RESTATEMENT_HUMAN),
     ])
     chain = prompt | llm | StrOutputParser()
@@ -436,7 +448,7 @@ def _generate_notations_table(writer_context: dict, llm) -> str:
     models = writer_context.get("models", [])
     objectives = writer_context.get("objectives", [])
     prompt = ChatPromptTemplate.from_messages([
-        ("system", NOTATIONS_SYSTEM),
+        ("system", NOTATIONS_SYSTEM + _mcm_directive(writer_context)),
         ("human",  NOTATIONS_HUMAN),
     ])
     chain = prompt | llm | StrOutputParser()
@@ -468,7 +480,7 @@ def _generate_model_formulation(
     fb = f"\n【人工指导】\n{feedback_note}\n" if feedback_note else ""
 
     prompt = ChatPromptTemplate.from_messages([
-        ("system", MODEL_FORMULATION_SYSTEM),
+        ("system", MODEL_FORMULATION_SYSTEM + _mcm_directive(writer_context)),
         ("human",  MODEL_FORMULATION_HUMAN),
     ])
     chain = prompt | llm | StrOutputParser()
@@ -622,6 +634,7 @@ def build_writer_context(
     modeler_result: dict,
     coder_result:   dict,
     feedback_note:  str = "",
+    contest_mode:   str = "cumcm",
 ) -> dict:
     """
     从三个 Agent 的输出中提取关键字段，构建压缩后的 Writer 上下文。
@@ -715,6 +728,7 @@ def build_writer_context(
         "plots":                plots,
         "needs_review":         needs_review,
         "feedback_note":        feedback_note,
+        "contest_mode":         contest_mode,
         # 摘要锚点
         "abstract_anchors":     abstract_anchors,
     }

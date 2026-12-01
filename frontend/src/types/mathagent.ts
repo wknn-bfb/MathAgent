@@ -1,6 +1,7 @@
 export type AgentName = "analyst" | "modeler" | "coder" | "writer";
 export type ProviderType = "openai" | "anthropic";
 export type ExecutionMode = "auto" | "step_by_step";
+export type ContestMode = "cumcm" | "mcm";
 export type SessionStatus = "idle" | "running" | "paused" | "cancelled" | "completed" | "error";
 export type PipelineStage = "init" | "analyst_done" | "modeler_done" | "coder_done" | "writer_done";
 
@@ -128,6 +129,7 @@ export interface GraphState {
   data_files?: string[];
   data_context?: string;
   session_id?: string;
+  contest_mode?: ContestMode;
   execution_mode?: ExecutionMode;
   status?: SessionStatus;
   current_stage?: PipelineStage;
@@ -202,6 +204,14 @@ export interface PresetItem {
   has_attachments: boolean;
   summary: string;
   problem_text: string;
+}
+
+export interface DemoItem {
+  demo_key: string;
+  title: string;
+  contest_mode: ContestMode;
+  models: string[];
+  problem_preview: string;
 }
 
 export interface ConfigTestResponse {

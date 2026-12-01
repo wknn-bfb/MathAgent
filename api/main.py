@@ -32,6 +32,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 import config
+from api.demo_snapshots import instantiate_demo_session, list_demos
 from api.presets import get_preset, list_presets, materialize_preset_files
 from api.runner import SessionRunManager
 from api.store import SessionStore
@@ -64,12 +65,14 @@ class CreateSessionRequest(BaseModel):
     problem_text: str = ""
     preset_id: str = ""
     execution_mode: str = "auto"
+    contest_mode: str = "cumcm"
 
 
 class UpdateSessionRequest(BaseModel):
     title: str | None = None
     problem_text: str | None = None
     execution_mode: str | None = None
+    contest_mode: str | None = None
     override_state: dict[str, Any] | None = None
 
 
@@ -80,6 +83,7 @@ class CloneSessionRequest(BaseModel):
 class RunPipelineRequest(BaseModel):
     problem_text: str | None = None
     execution_mode: str = "auto"
+    contest_mode: str | None = None
     llm_config: dict[str, Any] | None = None
     human_feedback: dict[str, Any] | None = None
     override_state: dict[str, Any] | None = None
@@ -89,6 +93,7 @@ class ResumePipelineRequest(BaseModel):
     target_stage: str | None = None
     problem_text: str | None = None
     execution_mode: str | None = None
+    contest_mode: str | None = None
     llm_config: dict[str, Any] | None = None
     human_feedback: dict[str, Any] | None = None
     override_state: dict[str, Any] | None = None
@@ -214,6 +219,19 @@ def create_app(
         )
         return {"session": session}
 
+    # ── Zero-Config Showcase Demos ───────────────────────────────────────────
+
+    @app.get("/api/demos")
+    def api_list_demos() -> dict[str, Any]:
+        return {"demos": list_demos()}
+
+    @app.post("/api/demos/{demo_key}/session")
+    def api_create_session_from_demo(demo_key: str) -> dict[str, Any]:
+        session = instantiate_demo_session(session_store, demo_key)
+        if not session:
+            raise HTTPException(status_code=404, detail=f"未找到示范快照：{demo_key}")
+        return {"session": session}
+
     # ── BYOK Config Test ─────────────────────────────────────────────────────
 
     @app.post("/api/config/test")
@@ -272,6 +290,7 @@ def create_app(
 
     @app.post("/api/sessions")
     def api_create_session(req: CreateSessionRequest) -> dict[str, Any]:
+        c_mode = req.contest_mode if req.contest_mode in ("cumcm", "mcm") else "cumcm"
         if req.preset_id and not req.problem_text.strip():
             session = _apply_preset_to_new_session(
                 session_store,
@@ -279,12 +298,15 @@ def create_app(
                 title=req.title,
                 execution_mode=req.execution_mode,
             )
+            st = {**session["state"], "contest_mode": c_mode}
+            session = session_store.update_session(session["id"], state=st) or session
         else:
             session = session_store.create_session(
                 title=req.title,
                 problem_text=req.problem_text,
                 preset_id=req.preset_id,
                 execution_mode=req.execution_mode,
+                initial_state={"contest_mode": c_mode},
             )
             if req.preset_id:
                 ctx_info = materialize_preset_files(req.preset_id, session["id"])
@@ -314,6 +336,8 @@ def create_app(
         new_state = _merge_override_state(existing["state"], req.override_state)
         if req.execution_mode in ("auto", "step_by_step"):
             new_state["execution_mode"] = req.execution_mode
+        if req.contest_mode in ("cumcm", "mcm"):
+            new_state["contest_mode"] = req.contest_mode
 
         updated = session_store.update_session(
             session_id,
@@ -445,6 +469,11 @@ def create_app(
         mode = req.execution_mode if req.execution_mode in ("auto", "step_by_step") else "auto"
         base_state = dict(session["state"])
         base_state = _merge_override_state(base_state, req.override_state)
+        c_mode = (
+            req.contest_mode
+            if req.contest_mode in ("cumcm", "mcm")
+            else (base_state.get("contest_mode") or "cumcm")
+        )
 
         # Fresh run clears previous stage outputs while retaining uploaded data files
         initial_state = {
@@ -452,6 +481,7 @@ def create_app(
             "data_files": base_state.get("data_files") or [],
             "data_context": base_state.get("data_context") or "",
             "session_id": session_id,
+            "contest_mode": c_mode,
             "execution_mode": mode,
             "status": "running",
             "current_stage": "init",
@@ -519,6 +549,8 @@ def create_app(
         base_state["problem_text"] = problem_text
         base_state["current_stage"] = target_stage
         base_state["execution_mode"] = mode
+        if req.contest_mode in ("cumcm", "mcm"):
+            base_state["contest_mode"] = req.contest_mode
         base_state["human_feedback"] = feedback
         base_state["status"] = "running"
 

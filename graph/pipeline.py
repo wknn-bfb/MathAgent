@@ -40,6 +40,7 @@ class GraphState(TypedDict, total=False):
     data_files: list  # 上传的附件数据路径列表
     data_context: str  # 自动探查生成的附件数据摘要（EDA）
     session_id: str  # 沙箱会话 ID（绑定 inputs/ 与中间文件）
+    contest_mode: str  # "cumcm" | "mcm"
     execution_mode: str  # "auto" | "step_by_step"
     status: str  # "idle" | "running" | "paused" | "cancelled" | "completed"
     metrics: dict  # 各阶段及累计 Token 与耗时统计
@@ -315,6 +316,8 @@ def writer_node(state: GraphState) -> GraphState:
     ctx_kwargs: dict[str, Any] = {}
     if writer_note:
         ctx_kwargs["feedback_note"] = writer_note
+    if state.get("contest_mode"):
+        ctx_kwargs["contest_mode"] = state["contest_mode"]
 
     writer_context = build_writer_context(
         analyst_result=_ensure_dict(state.get("analyst_result")),
@@ -528,6 +531,7 @@ def run_pipeline_stream(
             "data_files":     list(data_files or []),
             "data_context":   "",
             "session_id":     str(uuid.uuid4())[:8],
+            "contest_mode":   "cumcm",
             "execution_mode": eff_mode,
             "status":         "running",
             "metrics":        {},

@@ -7,6 +7,7 @@ import type { AnalystOutput, KeyVariable, Session } from "@/types/mathagent";
 interface AnalysisViewProps {
   session: Session;
   busy: boolean;
+  demoMode?: boolean;
   onSaveOverride: (analystOutput: AnalystOutput, analystNote: string) => Promise<void>;
   onRerunAnalyst: (analystNote: string) => Promise<void>;
   onContinueToModeler: (analystOutput: AnalystOutput, modelerNote: string) => Promise<void>;
@@ -24,6 +25,7 @@ function normalizeVariables(vars: AnalystOutput["key_variables"]): string[] {
 export default function AnalysisView({
   session,
   busy,
+  demoMode = false,
   onSaveOverride,
   onRerunAnalyst,
   onContinueToModeler,
@@ -75,7 +77,7 @@ export default function AnalysisView({
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || demoMode}
             onClick={() => onSaveOverride(buildEditedOutput(), analystNote)}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
           >
@@ -84,7 +86,7 @@ export default function AnalysisView({
           </button>
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || demoMode}
             onClick={() => onRerunAnalyst(analystNote)}
             className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-50"
           >
@@ -93,7 +95,7 @@ export default function AnalysisView({
           </button>
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || demoMode}
             onClick={() => onContinueToModeler(buildEditedOutput(), modelerNote)}
             className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
           >

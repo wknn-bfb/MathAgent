@@ -13,14 +13,17 @@ import {
   Trash2,
   Upload,
 } from "lucide-react";
-import type { PresetItem, Session, SessionSummary } from "@/types/mathagent";
+import type { DemoItem, PresetItem, Session, SessionSummary } from "@/types/mathagent";
 
 interface SidebarProps {
+  demos: DemoItem[];
   presets: PresetItem[];
   sessions: SessionSummary[];
   currentSession: Session | null;
   uploading: boolean;
+  demoMode?: boolean;
   onCreateBlank: () => void;
+  onApplyDemo: (demoKey: string) => void;
   onApplyPreset: (presetId: string) => void;
   onSelectSession: (sessionId: string) => void;
   onCloneSession: (sessionId: string) => void;
@@ -46,11 +49,14 @@ const STAGE_LABEL: Record<string, string> = {
 };
 
 export default function Sidebar({
+  demos,
   presets,
   sessions,
   currentSession,
   uploading,
+  demoMode = false,
   onCreateBlank,
+  onApplyDemo,
   onApplyPreset,
   onSelectSession,
   onCloneSession,
@@ -79,8 +85,10 @@ export default function Sidebar({
         </div>
         <button
           type="button"
+          disabled={demoMode}
+          title={demoMode ? "只读演示模式下不可新建空白运行会话" : "新建空白数学建模会话"}
           onClick={onCreateBlank}
-          className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1.5 text-xs font-medium text-white shadow-xs hover:bg-indigo-700"
+          className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1.5 text-xs font-medium text-white shadow-xs hover:bg-indigo-700 disabled:opacity-40"
         >
           <Plus className="h-3.5 w-3.5" />
           新会话
@@ -88,33 +96,84 @@ export default function Sidebar({
       </div>
 
       <div className="flex-1 space-y-5 overflow-y-auto px-3 py-4">
+        {/* Zero-Config Full Showcase Demos */}
+        {demos.length > 0 && (
+          <section>
+            <div className="mb-2 flex items-center justify-between px-1">
+              <span className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-indigo-600">
+                <Sparkles className="h-3.5 w-3.5" />
+                零配置全流程 Demo
+              </span>
+              <span className="text-[10px] text-slate-400">免 Key 秒看</span>
+            </div>
+            <div className="space-y-1.5">
+              {demos.map((d) => {
+                const isSelectedDemo =
+                  demoMode && currentSession?.preset_id === d.demo_key;
+                return (
+                  <button
+                    key={d.demo_key}
+                    type="button"
+                    onClick={() => onApplyDemo(d.demo_key)}
+                    className={`w-full rounded-lg border p-2.5 text-left transition ${
+                      isSelectedDemo
+                        ? "border-indigo-500 bg-indigo-50/80 shadow-xs"
+                        : "border-indigo-100 bg-indigo-50/40 hover:border-indigo-300 hover:bg-indigo-50/70"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="truncate text-xs font-semibold text-slate-900">
+                        {d.title.replace(/^【Demo · 国赛】|^\[Demo · MCM\]\s*/g, "")}
+                      </span>
+                      <span
+                        className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                          d.contest_mode === "mcm"
+                            ? "bg-sky-100 text-sky-800"
+                            : "bg-indigo-100 text-indigo-800"
+                        }`}
+                      >
+                        {d.contest_mode === "mcm" ? "MCM 英文" : "CUMCM 国赛"}
+                      </span>
+                    </div>
+                    <p className="mt-1 line-clamp-2 text-[11px] text-slate-500">
+                      {d.problem_preview}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+        )}
+
         {/* Built-in Presets */}
-        <section>
-          <div className="mb-2 flex items-center gap-1.5 px-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-            <Sparkles className="h-3.5 w-3.5 text-amber-500" />
-            内置 CUMCM 样例库
-          </div>
-          <div className="space-y-1.5">
-            {presets.map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                onClick={() => onApplyPreset(p.id)}
-                className="w-full rounded-lg border border-slate-200 bg-slate-50/70 p-2.5 text-left transition hover:border-indigo-300 hover:bg-indigo-50/40"
-              >
-                <div className="flex items-center justify-between gap-1">
-                  <span className="truncate text-xs font-semibold text-slate-800">{p.title}</span>
-                  <span className="shrink-0 rounded bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-500 ring-1 ring-slate-200">
-                    {p.category}
-                  </span>
-                </div>
-                <p className="mt-1 line-clamp-2 text-[11px] leading-relaxed text-slate-500">
-                  {p.summary}
-                </p>
-              </button>
-            ))}
-          </div>
-        </section>
+        {!demoMode && presets.length > 0 && (
+          <section>
+            <div className="mb-2 flex items-center gap-1.5 px-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+              <Sparkles className="h-3.5 w-3.5 text-amber-500" />
+              自填题干与样例模板
+            </div>
+            <div className="space-y-1.5">
+              {presets.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => onApplyPreset(p.id)}
+                  className="w-full rounded-lg border border-slate-200 bg-slate-50/70 p-2.5 text-left transition hover:border-indigo-300 hover:bg-indigo-50/40"
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="truncate text-xs font-semibold text-slate-800">{p.title}</span>
+                    <span className="shrink-0 rounded bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-500 ring-1 ring-slate-200">
+                      {p.category}
+                    </span>
+                  </div>
+                  <p className="mt-1 line-clamp-2 text-[11px] leading-relaxed text-slate-500">
+                    {p.summary}
+                  </p>
+                </button>
+              ))}
+            </div>
+          </section>
+        )}
 
         {/* Attachments & EDA Preview */}
         <section className="rounded-xl border border-slate-200 bg-slate-50/60 p-3">
@@ -125,7 +184,7 @@ export default function Sidebar({
             </div>
             <button
               type="button"
-              disabled={!currentSession || uploading}
+              disabled={!currentSession || uploading || demoMode}
               onClick={() => fileInputRef.current?.click()}
               className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
             >
@@ -231,27 +290,29 @@ export default function Sidebar({
                       />
                       <span className="truncate text-xs font-semibold text-slate-800">{s.title}</span>
                     </div>
-                    <div
-                      className="flex shrink-0 items-center gap-1 opacity-0 transition group-hover:opacity-100"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => onCloneSession(s.id)}
-                        title="克隆此会话用于多方案对比"
-                        className="rounded p-1 text-slate-400 hover:bg-white hover:text-indigo-600"
+                    {!demoMode && (
+                      <div
+                        className="flex shrink-0 items-center gap-1 opacity-0 transition group-hover:opacity-100"
+                        onClick={(e) => e.stopPropagation()}
                       >
-                        <Copy className="h-3 w-3" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onDeleteSession(s.id)}
-                        title="删除会话"
-                        className="rounded p-1 text-slate-400 hover:bg-white hover:text-rose-600"
-                      >
-                        <Trash2 className="h-3 w-3" />
-                      </button>
-                    </div>
+                        <button
+                          type="button"
+                          onClick={() => onCloneSession(s.id)}
+                          title="克隆此会话用于多方案对比"
+                          className="rounded p-1 text-slate-400 hover:bg-white hover:text-indigo-600"
+                        >
+                          <Copy className="h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onDeleteSession(s.id)}
+                          title="删除会话"
+                          className="rounded p-1 text-slate-400 hover:bg-white hover:text-rose-600"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                    )}
                   </div>
 
                   <div className="mt-1.5 flex items-center justify-between text-[10px] text-slate-500">

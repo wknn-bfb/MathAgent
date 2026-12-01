@@ -12,11 +12,13 @@ import {
   Save,
 } from "lucide-react";
 import MarkdownRenderer from "@/components/MarkdownRenderer";
+import { buildClientPaperExport } from "@/lib/demoData";
 import type { Session, WriterOutput } from "@/types/mathagent";
 
 interface WriterViewProps {
   session: Session;
   busy: boolean;
+  demoMode?: boolean;
   onSaveManuscript: (sections: Partial<WriterOutput>) => Promise<void>;
   onRewritePaper: (writerNote: string) => Promise<void>;
   onExportBundle: () => Promise<{ filename: string; download_url: string }>;
@@ -44,6 +46,7 @@ const SECTIONS: Array<{ key: SectionKey; label: string }> = [
 export default function WriterView({
   session,
   busy,
+  demoMode = false,
   onSaveManuscript,
   onRewritePaper,
   onExportBundle,
@@ -117,9 +120,34 @@ export default function WriterView({
     }
   };
 
+  const triggerBlobDownload = (content: string, filename: string, mime: string) => {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
   const handleExport = async () => {
     setExporting(true);
     try {
+      if (demoMode) {
+        const mergedSession: Session = {
+          ...session,
+          state: {
+            ...session.state,
+            writer_result: { ...(session.state?.writer_result || {}), output: draft },
+          },
+        };
+        const { markdown, latex } = buildClientPaperExport(mergedSession);
+        triggerBlobDownload(markdown, "paper.md", "text/markdown;charset=utf-8");
+        triggerBlobDownload(latex, "paper.tex", "application/x-tex;charset=utf-8");
+        return;
+      }
       await onSaveManuscript(draft);
       const res = await onExportBundle();
       setLastDownloadUrl(res.download_url);
@@ -142,30 +170,39 @@ export default function WriterView({
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-5 py-3.5 shadow-xs">
         <div>
           <div className="flex items-center gap-2">
-            <h2 className="text-sm font-bold text-slate-900">阶段 4：CUMCM 论文双栏编辑器与学术交付</h2>
+            <h2 className="text-sm font-bold text-slate-900">
+              阶段 4：{session.state?.contest_mode === "mcm" ? "MCM/ICM 英文" : "CUMCM 中文"}双栏编辑器与学术交付
+            </h2>
             <span className="rounded bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700">
               {rawOutput.mode === "vision" ? "多模态看图写作" : "数值文本写作"}
             </span>
+            <span className="rounded bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700">
+              booktabs 三线表
+            </span>
           </div>
           <p className="mt-0.5 text-xs text-slate-500">
-            支持逐章修订 Markdown/LaTeX 公式并实时 KaTeX 渲染，保存后可一键导出 .md + .tex + .docx + figures 打包
+            {demoMode
+              ? "静态演示模式下支持在线编辑即时预览，点击导出可直接下载 .md 与 .tex（完整 .docx + .zip 请用本地 Docker）"
+              : "支持逐章修订 Markdown/LaTeX 公式并实时 KaTeX 渲染，保存后可一键导出 .md + .tex + .docx + figures 打包"}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={saving || busy}
-            onClick={handleSave}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-          >
-            {savedNotice ? (
-              <Check className="h-3.5 w-3.5 text-emerald-600" />
-            ) : (
-              <Save className="h-3.5 w-3.5" />
-            )}
-            {savedNotice ? "已保存" : "保存文稿修改"}
-          </button>
+          {!demoMode && (
+            <button
+              type="button"
+              disabled={saving || busy}
+              onClick={handleSave}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            >
+              {savedNotice ? (
+                <Check className="h-3.5 w-3.5 text-emerald-600" />
+              ) : (
+                <Save className="h-3.5 w-3.5" />
+              )}
+              {savedNotice ? "已保存" : "保存文稿修改"}
+            </button>
+          )}
 
           <button
             type="button"
@@ -178,7 +215,7 @@ export default function WriterView({
             ) : (
               <FileArchive className="h-3.5 w-3.5" />
             )}
-            导出交付包 (.zip)
+            {demoMode ? "下载示例 .md + .tex" : "导出交付包 (.zip)"}
           </button>
 
           {lastDownloadUrl && (
@@ -223,7 +260,7 @@ export default function WriterView({
           />
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || demoMode}
             onClick={() => onRewritePaper(writerNote)}
             className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-50"
           >

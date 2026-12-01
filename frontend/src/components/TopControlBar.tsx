@@ -16,6 +16,7 @@ import {
   Terminal,
 } from "lucide-react";
 import type {
+  ContestMode,
   ExecutionMode,
   LlmConfigState,
   PipelineStage,
@@ -29,11 +30,14 @@ interface TopControlBarProps {
   session: Session | null;
   activeTab: WorkspaceTab;
   executionMode: ExecutionMode;
+  contestMode: ContestMode;
   llmConfig: LlmConfigState;
   terminalOpen: boolean;
   cancelling?: boolean;
+  demoMode?: boolean;
   onSelectTab: (tab: WorkspaceTab) => void;
   onChangeMode: (mode: ExecutionMode) => void;
+  onChangeContestMode: (mode: ContestMode) => void;
   onRunAll: () => void;
   onResumeNext: () => void;
   onCancel: () => void;
@@ -72,11 +76,14 @@ export default function TopControlBar({
   session,
   activeTab,
   executionMode,
+  contestMode,
   llmConfig,
   terminalOpen,
   cancelling = false,
+  demoMode = false,
   onSelectTab,
   onChangeMode,
+  onChangeContestMode,
   onRunAll,
   onResumeNext,
   onCancel,
@@ -141,11 +148,42 @@ export default function TopControlBar({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {/* Contest Template Switch: CUMCM vs MCM/ICM */}
+          <div
+            title="选择论文写作与 LaTeX 导出模板语言"
+            className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-xs"
+          >
+            <button
+              type="button"
+              disabled={isRunning || demoMode}
+              onClick={() => onChangeContestMode("cumcm")}
+              className={`rounded-md px-2 py-1 font-medium transition ${
+                contestMode === "cumcm"
+                  ? "bg-white text-slate-900 shadow-xs"
+                  : "text-slate-500 hover:text-slate-800"
+              }`}
+            >
+              国赛 CUMCM
+            </button>
+            <button
+              type="button"
+              disabled={isRunning || demoMode}
+              onClick={() => onChangeContestMode("mcm")}
+              className={`rounded-md px-2 py-1 font-medium transition ${
+                contestMode === "mcm"
+                  ? "bg-white text-sky-700 shadow-xs"
+                  : "text-slate-500 hover:text-slate-800"
+              }`}
+            >
+              美赛 MCM
+            </button>
+          </div>
+
           {/* Auto vs Step-by-Step Switch */}
           <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-xs">
             <button
               type="button"
-              disabled={isRunning}
+              disabled={isRunning || demoMode}
               onClick={() => onChangeMode("auto")}
               className={`rounded-md px-2.5 py-1 font-medium transition ${
                 executionMode === "auto"
@@ -157,7 +195,7 @@ export default function TopControlBar({
             </button>
             <button
               type="button"
-              disabled={isRunning}
+              disabled={isRunning || demoMode}
               onClick={() => onChangeMode("step_by_step")}
               className={`rounded-md px-2.5 py-1 font-medium transition ${
                 executionMode === "step_by_step"
@@ -170,7 +208,11 @@ export default function TopControlBar({
           </div>
 
           {/* Primary Action Buttons */}
-          {isRunning ? (
+          {demoMode ? (
+            <span className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-700">
+              只读在线 Demo
+            </span>
+          ) : isRunning ? (
             <button
               type="button"
               disabled={cancelling}

@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { AlertTriangle, FileText, Sparkles } from "lucide-react";
+import { AlertTriangle, Check, Copy, FileText, Info, Sparkles } from "lucide-react";
 import AnalysisView from "@/components/AnalysisView";
 import ByokDrawer from "@/components/ByokDrawer";
 import CoderView from "@/components/CoderView";
@@ -14,10 +14,12 @@ import {
   cancelPipeline,
   cloneSession,
   createSession,
+  createSessionFromDemo,
   createSessionFromPreset,
   deleteSession,
   executeCoderCode,
   exportSessionBundle,
+  fetchDemos,
   fetchPresets,
   fetchSession,
   fetchSessions,
@@ -29,6 +31,11 @@ import {
   uploadSessionFiles,
 } from "@/lib/api";
 import {
+  STATIC_DEMO_ITEMS,
+  STATIC_DEMO_SESSIONS,
+  STATIC_DEMO_SUMMARIES,
+} from "@/lib/demoData";
+import {
   buildBackendLlmPayload,
   createEmptyLlmConfig,
   loadLlmConfig,
@@ -36,6 +43,8 @@ import {
 } from "@/lib/llmConfig";
 import type {
   AnalystOutput,
+  ContestMode,
+  DemoItem,
   ExecutionMode,
   HumanFeedback,
   LlmConfigState,
@@ -62,17 +71,21 @@ function stageToTab(stage?: string): WorkspaceTab {
 }
 
 export default function HomePage() {
+  const [demos, setDemos] = useState<DemoItem[]>(STATIC_DEMO_ITEMS);
   const [presets, setPresets] = useState<PresetItem[]>([]);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [currentSession, setCurrentSession] = useState<Session | null>(null);
   const [problemDraft, setProblemDraft] = useState("");
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("problem");
   const [executionMode, setExecutionMode] = useState<ExecutionMode>("auto");
+  const [contestMode, setContestMode] = useState<ContestMode>("cumcm");
   const [llmConfig, setLlmConfig] = useState<LlmConfigState>(createEmptyLlmConfig);
   const [byokOpen, setByokOpen] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [demoMode, setDemoMode] = useState(false);
+  const [copiedDocker, setCopiedDocker] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
   const eventSourceRef = useRef<EventSource | null>(null);
@@ -92,48 +105,81 @@ export default function HomePage() {
     return list;
   }, []);
 
-  const openSession = useCallback(async (sessionId: string, jumpToStageTab = false) => {
-    const { session } = await fetchSession(sessionId);
-    setCurrentSession(session);
-    setProblemDraft(session.problem_text || "");
-    setExecutionMode(session.execution_mode || "auto");
+  const applyLocalSession = useCallback((s: Session, jumpToStageTab = false) => {
+    setCurrentSession(s);
+    setProblemDraft(s.problem_text || "");
+    setExecutionMode(s.execution_mode || "auto");
+    setContestMode((s.state?.contest_mode as ContestMode) || "cumcm");
     setCancelling(false);
     if (jumpToStageTab) {
-      setActiveTab(stageToTab(session.current_stage));
+      setActiveTab(stageToTab(s.current_stage));
     }
   }, []);
 
+  const openSession = useCallback(
+    async (sessionId: string, jumpToStageTab = false) => {
+      if (demoMode) {
+        const found = STATIC_DEMO_SESSIONS.find((s) => s.id === sessionId);
+        if (found) applyLocalSession(found, jumpToStageTab);
+        return;
+      }
+      const { session } = await fetchSession(sessionId);
+      applyLocalSession(session, jumpToStageTab);
+    },
+    [demoMode, applyLocalSession],
+  );
+
+  // Boot: try live FastAPI backend; gracefully enter Read-Only Static Showcase Demo if static build or unreachable
   useEffect(() => {
     let cancelled = false;
+    const enterStaticDemo = () => {
+      if (cancelled) return;
+      setDemoMode(true);
+      setDemos(STATIC_DEMO_ITEMS);
+      setSessions(STATIC_DEMO_SUMMARIES);
+      applyLocalSession(STATIC_DEMO_SESSIONS[0], true);
+    };
+
+    if (process.env.NEXT_PUBLIC_STATIC_DEMO === "true") {
+      enterStaticDemo();
+      return () => {
+        cancelled = true;
+      };
+    }
+
     (async () => {
       try {
-        const [presetList, sessionList] = await Promise.all([fetchPresets(), fetchSessions()]);
+        const [demoList, presetList, sessionList] = await Promise.all([
+          fetchDemos().catch(() => STATIC_DEMO_ITEMS),
+          fetchPresets(),
+          fetchSessions(),
+        ]);
         if (cancelled) return;
+        setDemos(demoList);
         setPresets(presetList);
         setSessions(sessionList);
         if (sessionList.length > 0) {
           await openSession(sessionList[0].id, true);
+        } else if (demoList.length > 0) {
+          const demoSession = await createSessionFromDemo(demoList[0].demo_key);
+          if (cancelled) return;
+          applyLocalSession(demoSession, true);
+          await refreshSessionsList();
         } else if (presetList.length > 0) {
           const created = await createSessionFromPreset(presetList[0].id);
           if (cancelled) return;
-          setCurrentSession(created);
-          setProblemDraft(created.problem_text || "");
+          applyLocalSession(created, false);
           await refreshSessionsList();
         }
-      } catch (err) {
-        if (!cancelled) {
-          setErrorBanner(
-            err instanceof Error
-              ? `无法连接后端服务（请确认 FastAPI 8000 端口已启动）：${err.message}`
-              : "初始化失败",
-          );
-        }
+      } catch {
+        // Static hosting (Vercel / GitHub Pages) without backend -> Zero-Config Showcase Mode
+        enterStaticDemo();
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, [openSession, refreshSessionsList]);
+  }, [applyLocalSession, openSession, refreshSessionsList]);
 
   const attachSse = useCallback(
     (sessionId: string) => {
@@ -237,32 +283,48 @@ export default function HomePage() {
   }, []);
 
   const handleCreateBlank = async () => {
+    if (demoMode) return;
     setErrorBanner(null);
-    const created = await createSession({ title: "新数学建模会话", execution_mode: executionMode });
-    setCurrentSession(created);
-    setProblemDraft("");
+    const created = await createSession({
+      title: "新数学建模会话",
+      execution_mode: executionMode,
+      contest_mode: contestMode,
+    });
+    applyLocalSession(created, false);
     setActiveTab("problem");
     await refreshSessionsList();
   };
 
+  const handleApplyDemo = async (demoKey: string) => {
+    setErrorBanner(null);
+    if (demoMode) {
+      const target = STATIC_DEMO_SESSIONS.find((d) => d.preset_id === demoKey);
+      if (target) applyLocalSession(target, true);
+      return;
+    }
+    const created = await createSessionFromDemo(demoKey);
+    applyLocalSession(created, true);
+    await refreshSessionsList();
+  };
+
   const handleApplyPreset = async (presetId: string) => {
+    if (demoMode) return;
     setErrorBanner(null);
     const created = await createSessionFromPreset(presetId);
-    setCurrentSession(created);
-    setProblemDraft(created.problem_text || "");
+    applyLocalSession(created, false);
     setActiveTab("problem");
     await refreshSessionsList();
   };
 
   const handleCloneSession = async (sessionId: string) => {
+    if (demoMode) return;
     const cloned = await cloneSession(sessionId);
-    setCurrentSession(cloned);
-    setProblemDraft(cloned.problem_text || "");
-    setActiveTab(stageToTab(cloned.current_stage));
+    applyLocalSession(cloned, true);
     await refreshSessionsList();
   };
 
   const handleDeleteSession = async (sessionId: string) => {
+    if (demoMode) return;
     await deleteSession(sessionId);
     const list = await refreshSessionsList();
     if (currentSession?.id === sessionId) {
@@ -276,13 +338,12 @@ export default function HomePage() {
   };
 
   const handleUploadFiles = async (files: File[], appendPdfToProblem: boolean) => {
-    if (!currentSession) return;
+    if (!currentSession || demoMode) return;
     setUploading(true);
     setErrorBanner(null);
     try {
       const res = await uploadSessionFiles(currentSession.id, files, appendPdfToProblem);
-      setCurrentSession(res.session);
-      setProblemDraft(res.session.problem_text || "");
+      applyLocalSession(res.session, false);
       await refreshSessionsList();
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : "上传失败");
@@ -292,19 +353,29 @@ export default function HomePage() {
   };
 
   const saveProblemDraftIfNeeded = async () => {
-    if (!currentSession) return;
-    if (problemDraft !== currentSession.problem_text) {
+    if (!currentSession || demoMode) return;
+    const curMode = (currentSession.state?.contest_mode as ContestMode) || "cumcm";
+    if (problemDraft !== currentSession.problem_text || contestMode !== curMode) {
       const updated = await updateSession(currentSession.id, {
         problem_text: problemDraft,
         execution_mode: executionMode,
+        contest_mode: contestMode,
       });
       setCurrentSession(updated);
       await refreshSessionsList();
     }
   };
 
+  const handleChangeContestMode = async (nextMode: ContestMode) => {
+    setContestMode(nextMode);
+    if (currentSession && !demoMode && currentSession.status !== "running") {
+      const updated = await updateSession(currentSession.id, { contest_mode: nextMode });
+      setCurrentSession(updated);
+    }
+  };
+
   const handleRunAll = async () => {
-    if (!currentSession) return;
+    if (!currentSession || demoMode) return;
     setErrorBanner(null);
     try {
       await saveProblemDraftIfNeeded();
@@ -312,6 +383,7 @@ export default function HomePage() {
       await startRunPipeline(currentSession.id, {
         problem_text: problemDraft,
         execution_mode: executionMode,
+        contest_mode: contestMode,
         llm_config: buildBackendLlmPayload(llmConfig),
       });
       setCurrentSession((prev) => (prev ? { ...prev, status: "running", logs: [] } : prev));
@@ -326,7 +398,7 @@ export default function HomePage() {
     overrideState?: Record<string, unknown>,
     humanFeedback?: HumanFeedback,
   ) => {
-    if (!currentSession) return;
+    if (!currentSession || demoMode) return;
     setErrorBanner(null);
     try {
       setTerminalOpen(true);
@@ -334,6 +406,7 @@ export default function HomePage() {
         target_stage: targetStage,
         problem_text: problemDraft,
         execution_mode: executionMode,
+        contest_mode: contestMode,
         llm_config: buildBackendLlmPayload(llmConfig),
         override_state: overrideState,
         human_feedback: humanFeedback,
@@ -346,7 +419,7 @@ export default function HomePage() {
   };
 
   const handleCancel = async () => {
-    if (!currentSession || cancelling) return;
+    if (!currentSession || cancelling || demoMode) return;
     setCancelling(true);
     try {
       await cancelPipeline(currentSession.id);
@@ -361,11 +434,14 @@ export default function HomePage() {
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-slate-50 text-slate-900">
       <Sidebar
+        demos={demos}
         presets={presets}
         sessions={sessions}
         currentSession={currentSession}
         uploading={uploading}
+        demoMode={demoMode}
         onCreateBlank={handleCreateBlank}
+        onApplyDemo={handleApplyDemo}
         onApplyPreset={handleApplyPreset}
         onSelectSession={(sid) => openSession(sid, true)}
         onCloneSession={handleCloneSession}
@@ -378,17 +454,43 @@ export default function HomePage() {
           session={currentSession}
           activeTab={activeTab}
           executionMode={executionMode}
+          contestMode={contestMode}
           llmConfig={llmConfig}
           terminalOpen={terminalOpen}
           cancelling={cancelling}
+          demoMode={demoMode}
           onSelectTab={setActiveTab}
           onChangeMode={setExecutionMode}
+          onChangeContestMode={handleChangeContestMode}
           onRunAll={handleRunAll}
           onResumeNext={() => triggerResume("auto_next")}
           onCancel={handleCancel}
           onOpenByok={() => setByokOpen(true)}
           onToggleTerminal={() => setTerminalOpen((v) => !v)}
         />
+
+        {demoMode && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-indigo-200 bg-indigo-50/90 px-5 py-2 text-xs text-indigo-900">
+            <div className="flex items-center gap-2">
+              <Info className="h-4 w-4 shrink-0 text-indigo-600" />
+              <span>
+                <strong>零配置展示模式</strong>：正在浏览完整跑通的国赛 / 美赛演示产物（无需 API Key）。如需跑自己的赛题与在线 Python 沙箱，请在本地一键启动：
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={async () => {
+                await navigator.clipboard.writeText("docker compose up --build");
+                setCopiedDocker(true);
+                setTimeout(() => setCopiedDocker(false), 1800);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-md border border-indigo-200 bg-white px-2.5 py-1 font-mono text-[11px] font-semibold text-indigo-700 hover:bg-indigo-50"
+            >
+              {copiedDocker ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
+              {copiedDocker ? "已复制命令" : "docker compose up --build"}
+            </button>
+          </div>
+        )}
 
         {errorBanner && (
           <div className="flex items-center justify-between border-b border-rose-200 bg-rose-50 px-5 py-2 text-xs text-rose-800">
@@ -410,7 +512,7 @@ export default function HomePage() {
           {!currentSession ? (
             <div className="flex h-full flex-col items-center justify-center text-slate-400">
               <Sparkles className="mb-2 h-8 w-8 text-indigo-400" />
-              <p className="text-sm">请从左侧选择一个样例或新建数学建模会话</p>
+              <p className="text-sm">请从左侧选择一个 Demo 样例或新建数学建模会话</p>
             </div>
           ) : activeTab === "problem" ? (
             <div className="mx-auto max-w-4xl space-y-4">
@@ -420,16 +522,19 @@ export default function HomePage() {
                     <FileText className="h-4 w-4 text-indigo-600" />
                     <h2 className="text-sm font-semibold text-slate-900">数学建模赛题描述</h2>
                   </div>
-                  <button
-                    type="button"
-                    onClick={saveProblemDraftIfNeeded}
-                    className="rounded-lg border border-slate-200 px-3 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50"
-                  >
-                    保存题干修改
-                  </button>
+                  {!demoMode && (
+                    <button
+                      type="button"
+                      onClick={saveProblemDraftIfNeeded}
+                      className="rounded-lg border border-slate-200 px-3 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50"
+                    >
+                      保存题干修改
+                    </button>
+                  )}
                 </div>
                 <textarea
                   value={problemDraft}
+                  readOnly={demoMode}
                   onChange={(e) => setProblemDraft(e.target.value)}
                   rows={14}
                   placeholder="在此粘贴数学建模题干，或在左侧上传 PDF / CSV / Excel 数据文件..."
@@ -441,6 +546,7 @@ export default function HomePage() {
             <AnalysisView
               session={currentSession}
               busy={isBusy}
+              demoMode={demoMode}
               onSaveOverride={async (analystOut: AnalystOutput, analystNote: string) => {
                 const updated = await updateSession(currentSession.id, {
                   override_state: {
@@ -465,6 +571,7 @@ export default function HomePage() {
             <ModelerView
               session={currentSession}
               busy={isBusy}
+              demoMode={demoMode}
               onSaveOverride={async (modelerOut: ModelerOutput, modelerNote: string) => {
                 const updated = await updateSession(currentSession.id, {
                   override_state: {
@@ -489,6 +596,7 @@ export default function HomePage() {
             <CoderView
               session={currentSession}
               busy={isBusy}
+              demoMode={demoMode}
               onRerunSubquestions={async (subIndices: number[], coderNote: string) => {
                 await triggerResume("modeler_done", undefined, {
                   rerun_sub_questions: subIndices,
@@ -512,7 +620,9 @@ export default function HomePage() {
             <WriterView
               session={currentSession}
               busy={isBusy}
+              demoMode={demoMode}
               onSaveManuscript={async (sections: Partial<WriterOutput>) => {
+                if (demoMode) return;
                 const res = await updateManuscript(currentSession.id, sections);
                 setCurrentSession(res.session);
               }}

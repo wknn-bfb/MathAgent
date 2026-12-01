@@ -187,6 +187,22 @@ class TestAcademicExporter(unittest.TestCase):
         tex = build_latex_document(state, ["figures/fig_1.png"])
         self.assertIn("\\documentclass[12pt,a4paper]{ctexart}", tex)
         self.assertIn("\\includegraphics", tex)
+        self.assertIn("\\toprule", tex)
+        self.assertIn("\\midrule", tex)
+        self.assertIn("\\bottomrule", tex)
+        self.assertIn("\\label{fig:1}", tex)
+
+        mcm_state = {
+            **state,
+            "contest_mode": "mcm",
+            "problem_text": "MCM Problem C: Cold-Chain Hub Optimization",
+        }
+        mcm_tex = build_latex_document(mcm_state, ["figures/fig_1.png"])
+        self.assertIn("\\documentclass[12pt,letterpaper]{article}", mcm_tex)
+        self.assertIn("\\section{Introduction and Problem Restatement}", mcm_tex)
+        self.assertIn("\\toprule", mcm_tex)
+        mcm_md = build_markdown_document(mcm_state, ["figures/fig_1.png"])
+        self.assertIn("## Summary", mcm_md)
 
         with tempfile.TemporaryDirectory() as td:
             zip_path = export_deliverable_bundle(state, export_dir=td)

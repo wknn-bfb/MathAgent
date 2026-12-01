@@ -1,5 +1,7 @@
 import type {
   ConfigTestResponse,
+  ContestMode,
+  DemoItem,
   ExecutionMode,
   HumanFeedback,
   PresetItem,
@@ -35,6 +37,19 @@ export async function fetchPresets(): Promise<PresetItem[]> {
   return data.presets;
 }
 
+export async function fetchDemos(): Promise<DemoItem[]> {
+  const data = await requestJson<{ demos: DemoItem[] }>("/api/demos");
+  return data.demos;
+}
+
+export async function createSessionFromDemo(demoKey: string): Promise<Session> {
+  const data = await requestJson<{ session: Session }>(
+    `/api/demos/${encodeURIComponent(demoKey)}/session`,
+    { method: "POST" },
+  );
+  return data.session;
+}
+
 export async function createSessionFromPreset(presetId: string): Promise<Session> {
   const data = await requestJson<{ session: Session }>(
     `/api/presets/${encodeURIComponent(presetId)}/session`,
@@ -53,6 +68,7 @@ export async function createSession(payload: {
   problem_text?: string;
   preset_id?: string;
   execution_mode?: ExecutionMode;
+  contest_mode?: ContestMode;
 }): Promise<Session> {
   const data = await requestJson<{ session: Session }>("/api/sessions", {
     method: "POST",
@@ -74,6 +90,7 @@ export async function updateSession(
     title?: string;
     problem_text?: string;
     execution_mode?: ExecutionMode;
+    contest_mode?: ContestMode;
     override_state?: Record<string, unknown>;
   },
 ): Promise<Session> {
@@ -146,6 +163,7 @@ export async function startRunPipeline(
   payload: {
     problem_text?: string;
     execution_mode: ExecutionMode;
+    contest_mode?: ContestMode;
     llm_config: Record<string, unknown>;
     human_feedback?: HumanFeedback;
     override_state?: Record<string, unknown>;
@@ -164,6 +182,7 @@ export async function resumePipeline(
     target_stage?: string;
     problem_text?: string;
     execution_mode?: ExecutionMode;
+    contest_mode?: ContestMode;
     llm_config: Record<string, unknown>;
     human_feedback?: HumanFeedback;
     override_state?: Record<string, unknown>;
