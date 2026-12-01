@@ -244,7 +244,7 @@ def run_and_update(
         yield (
             _progress_html("init", False),
             gr.update(value="请输入赛题文本"),
-            *([gr.update()] * 18),
+            *([gr.update()] * 19),
             current_state,
         )
         return
@@ -252,7 +252,7 @@ def run_and_update(
     yield (
         _progress_html("init", False),
         gr.update(value="⏳ 正在运行 Pipeline，请稍候…"),
-        *([gr.update()] * 18),
+        *([gr.update()] * 19),
         current_state,
     )
 
@@ -335,7 +335,8 @@ def run_and_update(
         result_a = _safe_get(w_out, "result_analysis",     default="（空）")
 
         log_text = _build_log(cur_state, live_logs=live_logs)
-        md_path = _write_export(cur_state) if stage == "writer_done" else None
+        raw_md   = _export_markdown(cur_state) if stage == "writer_done" else ""
+        md_path  = _write_export(cur_state) if stage == "writer_done" else None
 
         return (
             _progress_html(stage, review),
@@ -352,6 +353,7 @@ def run_and_update(
             assume,
             model_sec,
             result_a,
+            raw_md,
             md_path,
             log_text,
             gr.update(value=""),
@@ -373,7 +375,7 @@ def run_and_update(
                 yield (
                     gr.update(),
                     gr.update(value=f"⏳ {payload}"),
-                    *([gr.update()] * 13),
+                    *([gr.update()] * 14),
                     "\n".join(live_logs[-80:]),
                     *([gr.update()] * 5),
                 )
@@ -384,7 +386,7 @@ def run_and_update(
                 yield (
                     _progress_html("init", True),
                     gr.update(value=f"❌ Pipeline 崩溃（未被降级捕获）:\n{payload}"),
-                    *([gr.update()] * 18),
+                    *([gr.update()] * 19),
                     state,
                 )
     except Exception:
@@ -392,7 +394,7 @@ def run_and_update(
         yield (
             _progress_html("init", True),
             gr.update(value=f"❌ Pipeline 崩溃（未被降级捕获）:\n{err}"),
-            *([gr.update()] * 18),
+            *([gr.update()] * 19),
             state,
         )
 
@@ -403,22 +405,22 @@ def _build_code_markdown(sub_list: list[dict]) -> str:
     parts = []
     for item in sub_list:
         q = item.get("sub_q", "?")
-        code = item.get("code", "")
-        out  = item.get("output", "") or item.get("stderr", "")
+        code = (item.get("code") or "").rstrip()
+        out  = (item.get("output") or item.get("stderr") or "").rstrip()
         verified = item.get("verified")
         note = item.get("verification_note", "")
         badge = ""
         if verified is True:
-            badge = f" <span style='color:#188038;font-size:12px;'>[✅ 已校验: {note or '通过'}]</span>"
+            badge = f" `[✅ 已校验: {note or '通过'}]`"
         elif verified is False:
-            badge = f" <span style='color:#d93025;font-size:12px;'>[⚠️ 需复核: {note or '未通过'}]</span>"
+            badge = f" `[⚠️ 需复核: {note or '未通过'}]`"
         parts.append(
-            f"<div class='code-card'><h3>Question {q}{badge}</h3>\n"
-            f"```python\n{code}\n```\n"
-            f"<p class='output-title'>控制台输出：</p>\n"
-            f"<code>{out}</code></div>"
+            f"### Question {q}{badge}\n\n"
+            f"```python\n{code}\n```\n\n"
+            f"**控制台输出：**\n\n"
+            f"```text\n{out or '（无输出）'}\n```"
         )
-    return "\n".join(parts)
+    return "\n\n---\n\n".join(parts)
 
 
 def _status_text(state: dict) -> str:
@@ -427,6 +429,28 @@ def _status_text(state: dict) -> str:
     label  = STAGE_LABELS.get(stage, ("未知", -1))[0]
     suffix = "  |  异常降级" if review else "  |  Pipeline 正常"
     return f"节点状态: {label} {suffix}"
+
+
+def _sanitize_for_log(obj, key_name: str = ""):
+    """递归过滤日志快照中的 base64 图片数据与超长字段，避免日志区被刷屏"""
+    if isinstance(obj, dict):
+        return {k: _sanitize_for_log(v, k) for k, v in obj.items()}
+    if isinstance(obj, list):
+        if key_name == "plots":
+            return [
+                f"<PNG[{i}] base64 omitted, {len(item)} chars>"
+                if isinstance(item, str) else _sanitize_for_log(item, key_name)
+                for i, item in enumerate(obj, 1)
+            ]
+        return [_sanitize_for_log(item, key_name) for item in obj]
+    if isinstance(obj, str):
+        if key_name == "image_base64" and obj:
+            return f"<PNG base64 omitted, {len(obj)} chars>"
+        if obj.startswith("data:image/"):
+            return f"<Image data URI omitted, {len(obj)} chars>"
+        if len(obj) > 1500:
+            return f"{obj[:300]}... (truncated, {len(obj)} chars)"
+    return obj
 
 
 def _build_log(state: dict, live_logs: list[str] | None = None) -> str:
@@ -445,9 +469,14 @@ def _build_log(state: dict, live_logs: list[str] | None = None) -> str:
         lines.append(f"[{e.get('stage')}] {e.get('error', '')[:300]}")
     if not state.get("error_log"):
         lines.append("(No logs or warnings registered)")
-    lines += ["", "─── METADATA GRAPH STATE ───",
-              json.dumps({k: v for k, v in state.items() if k != "error_log"},
-                         ensure_ascii=False, indent=2, default=str)]
+    sanitized_state = _sanitize_for_log(
+        {k: v for k, v in state.items() if k != "error_log"}
+    )
+    lines += [
+        "",
+        "─── METADATA GRAPH STATE ───",
+        json.dumps(sanitized_state, ensure_ascii=False, indent=2, default=str),
+    ]
     return "\n".join(lines)
 
 
@@ -828,6 +857,24 @@ code, pre, .code-block, .output-title {
     font-size: 12px !important;
     line-height: 1.5 !important;
 }
+
+/* ── 论文渲染卡片 ── */
+.manuscript-card {
+    background: var(--bg-surface) !important;
+    border: 1px solid var(--border-color) !important;
+    border-radius: 12px !important;
+    padding: 16px 20px !important;
+    margin-bottom: 14px !important;
+    line-height: 1.75 !important;
+}
+.manuscript-section-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+    margin: 12px 0 6px 2px;
+}
 """
 
 DEMO_PROBLEM = textwrap.dedent("""\
@@ -943,10 +990,47 @@ def build_app() -> gr.Blocks:
 
                     # ── Tab 4：论文写作 ──────────────────────────────────────────────
                     with gr.Tab("Manuscript"):
-                        txt_abstract          = gr.Textbox(label="Abstract / 摘要",       lines=6,  interactive=False)
-                        txt_assumptions       = gr.Textbox(label="Assumptions & Notations / 假设与符号说明", lines=8, interactive=False)
-                        txt_model_formulation = gr.Textbox(label="Problem Analysis & Model Formulation / 问题重述与模型建立求解", lines=10, interactive=False)
-                        txt_result_analysis   = gr.Textbox(label="Results & Discussion / 结果分析与讨论",   lines=10, interactive=False)
+                        _latex_delims = [
+                            {"left": "$$", "right": "$$", "display": True},
+                            {"left": "$",  "right": "$",  "display": False},
+                        ]
+                        gr.HTML('<div class="manuscript-section-title">Abstract / 摘要</div>')
+                        txt_abstract = gr.Markdown(
+                            value="（等待生成摘要）",
+                            latex_delimiters=_latex_delims,
+                            container=True,
+                            padding=True,
+                            buttons=["copy"],
+                            elem_classes=["manuscript-card"],
+                        )
+                        gr.HTML('<div class="manuscript-section-title">Assumptions & Notations / 假设与符号说明</div>')
+                        txt_assumptions = gr.Markdown(
+                            value="（等待生成假设与符号说明）",
+                            latex_delimiters=_latex_delims,
+                            container=True,
+                            padding=True,
+                            buttons=["copy"],
+                            elem_classes=["manuscript-card"],
+                        )
+                        gr.HTML('<div class="manuscript-section-title">Problem Analysis & Model Formulation / 问题重述与模型建立求解</div>')
+                        txt_model_formulation = gr.Markdown(
+                            value="（等待生成模型建立与求解）",
+                            latex_delimiters=_latex_delims,
+                            container=True,
+                            padding=True,
+                            buttons=["copy"],
+                            elem_classes=["manuscript-card"],
+                        )
+                        gr.HTML('<div class="manuscript-section-title">Results & Discussion / 结果分析与讨论</div>')
+                        txt_result_analysis = gr.Markdown(
+                            value="（等待生成结果分析）",
+                            latex_delimiters=_latex_delims,
+                            container=True,
+                            padding=True,
+                            buttons=["copy"],
+                            elem_classes=["manuscript-card"],
+                        )
+                        raw_manuscript = gr.Textbox(visible=False)
                         file_export = gr.File(label="下载论文完整交付包 (.zip: MD / LaTeX / Word / 图表)", interactive=False)
                         btn_copy_paper = gr.Button("Copy Entire Manuscript to Clipboard", variant="secondary")
                         copy_status = gr.HTML("")
@@ -975,13 +1059,14 @@ def build_app() -> gr.Blocks:
             txt_assumptions,       # 11
             txt_model_formulation, # 12
             txt_result_analysis,   # 13
-            file_export,           # 14
-            log_box,               # 15
-            override_objectives,   # 16
-            override_constraints,  # 17
-            override_models,       # 18
-            override_rerun,        # 19
-            app_state,             # 20
+            raw_manuscript,        # 14
+            file_export,           # 15
+            log_box,               # 16
+            override_objectives,   # 17
+            override_constraints,  # 18
+            override_models,       # 19
+            override_rerun,        # 20
+            app_state,             # 21
         ]
 
         # ── 事件绑定 ────────────────────────────────────────────────────────
@@ -1035,17 +1120,11 @@ def build_app() -> gr.Blocks:
 
         btn_copy_paper.click(
             fn=None,
-            inputs=[txt_abstract, txt_assumptions, txt_model_formulation, txt_result_analysis],
+            inputs=[raw_manuscript],
             outputs=[copy_status],
             js="""
-(abstract, assumptions, formulation, result_analysis) => {
-    const full = [
-        "## 摘要\\n" + abstract,
-        "## 假设与符号说明\\n" + assumptions,
-        "## 问题重述与模型建立求解\\n" + formulation,
-        "## 结果分析\\n" + result_analysis,
-    ].join("\\n\\n");
-    return navigator.clipboard.writeText(full).then(() => {
+(full) => {
+    return navigator.clipboard.writeText(full || "").then(() => {
         return '<span style="color:#1a73e8; font-size:13px; margin-top:8px; display:block;">Content copied to clipboard successfully.</span>';
     }).catch(() => {
         return '<span style="color:#d93025; font-size:13px; margin-top:8px; display:block;">Copy failed. Please manually select and copy text.</span>';

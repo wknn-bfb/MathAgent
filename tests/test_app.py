@@ -184,8 +184,9 @@ class TestBuildCodeMarkdown(unittest.TestCase):
     def test_single_sub_q(self):
         md = _build_code_markdown([{"sub_q": 1, "code": "x=1", "output": "1"}])
         self.assertIn("Question 1", md)
-        self.assertIn("x=1", md)
+        self.assertIn("```python\nx=1\n```", md)
         self.assertIn("1", md)
+        self.assertNotIn("<div", md)
 
     def test_multiple_sub_q(self):
         items = [
@@ -250,6 +251,25 @@ class TestBuildLog(unittest.TestCase):
         }
         log = _build_log(state)
         self.assertIn("analyst_done", log)
+
+    def test_sanitizes_base64_in_logs(self):
+        huge_b64 = "iVBORw0KGgo" + ("A" * 5000)
+        state = {
+            "current_stage": "coder_done",
+            "needs_review": False,
+            "error_log": [],
+            "coder_result": {
+                "output": {
+                    "image_base64": huge_b64,
+                    "plots": [huge_b64, huge_b64],
+                    "numerical_analysis": "ok",
+                }
+            },
+        }
+        log = _build_log(state)
+        self.assertNotIn("A" * 100, log)
+        self.assertIn("base64 omitted", log)
+        self.assertIn("ok", log)
 
 
 class TestExportMarkdown(unittest.TestCase):
