@@ -7,6 +7,7 @@ import {
   Clock,
   Cpu,
   KeyRound,
+  Loader2,
   PauseCircle,
   Play,
   RotateCcw,
@@ -30,6 +31,7 @@ interface TopControlBarProps {
   executionMode: ExecutionMode;
   llmConfig: LlmConfigState;
   terminalOpen: boolean;
+  cancelling?: boolean;
   onSelectTab: (tab: WorkspaceTab) => void;
   onChangeMode: (mode: ExecutionMode) => void;
   onRunAll: () => void;
@@ -72,6 +74,7 @@ export default function TopControlBar({
   executionMode,
   llmConfig,
   terminalOpen,
+  cancelling = false,
   onSelectTab,
   onChangeMode,
   onRunAll,
@@ -170,11 +173,16 @@ export default function TopControlBar({
           {isRunning ? (
             <button
               type="button"
+              disabled={cancelling}
               onClick={onCancel}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-rose-700"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-rose-700 disabled:cursor-wait disabled:opacity-75"
             >
-              <Square className="h-3.5 w-3.5 fill-current" />
-              安全中止
+              {cancelling ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Square className="h-3.5 w-3.5 fill-current" />
+              )}
+              {cancelling ? "正在中止..." : "安全中止"}
             </button>
           ) : isPaused && stage !== "writer_done" ? (
             <>

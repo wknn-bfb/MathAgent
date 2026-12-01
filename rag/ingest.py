@@ -17,6 +17,8 @@ import shutil
 import sys
 from pathlib import Path
 
+os.environ.setdefault("ANONYMIZED_TELEMETRY", "False")
+
 # 把项目根目录加到路径，方便 import config
 sys.path.insert(0, str(Path(__file__).parent.parent))
 import config
@@ -148,14 +150,23 @@ def _make_chunk(text: str, title_context: str, meta: dict) -> dict:
 # ── ChromaDB + BM25 入库 ─────────────────────────────────────────────────────
 
 def get_chroma_client() -> chromadb.PersistentClient:
+    from chromadb.config import Settings as ChromaSettings
+
     os.makedirs(config.CHROMA_PERSIST_DIR, exist_ok=True)
-    return chromadb.PersistentClient(path=config.CHROMA_PERSIST_DIR)
+    os.environ.setdefault("ANONYMIZED_TELEMETRY", "False")
+    return chromadb.PersistentClient(
+        path=config.CHROMA_PERSIST_DIR,
+        settings=ChromaSettings(anonymized_telemetry=False),
+    )
 
 
 def get_embed_fn():
-    print(f"  加载 Embedding 模型：{config.EMBED_MODEL}（首次运行需下载 ~500MB）")
+    from rag.retriever import resolve_embed_model_source
+
+    model_source = resolve_embed_model_source(config.EMBED_MODEL)
+    print(f"  加载 Embedding 模型：{model_source}")
     return SentenceTransformerEmbeddingFunction(
-        model_name=config.EMBED_MODEL,
+        model_name=model_source,
         device="cuda" if _has_cuda() else "cpu",
     )
 

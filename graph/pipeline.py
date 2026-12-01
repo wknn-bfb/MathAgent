@@ -15,6 +15,7 @@ import json
 import logging
 import queue
 import threading
+import time
 import traceback
 import uuid
 from typing import Any, Callable
@@ -23,7 +24,7 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import StateGraph, END
 from typing_extensions import TypedDict
 
-from utils.llm_factory import use_runtime_llm_config
+from utils.llm_factory import use_cancel_event, use_runtime_llm_config
 
 # ── 日志 ────────────────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -174,6 +175,13 @@ def analyst_node(state: GraphState) -> GraphState:
     new_error_log = list(state.get("error_log") or [])
     if err:
         new_error_log.append({"stage": "analyst", "error": err})
+    llm_err = ((result or {}).get("output") or {}).get("_llm_error") if isinstance(result, dict) else None
+    if llm_err:
+        new_error_log.append({"stage": "analyst", "error": str(llm_err)})
+    stage_cancelled = bool(isinstance(result, dict) and result.get("cancelled"))
+    any_cancelled = stage_cancelled or bool(
+        _CANCEL_EVENT.get() and _CANCEL_EVENT.get().is_set()  # type: ignore[union-attr]
+    )
 
     return {
         **state,
@@ -181,9 +189,10 @@ def analyst_node(state: GraphState) -> GraphState:
         "data_context":   data_context,
         "analyst_result": result or {},
         "metrics":        _update_stage_metrics(state, "analyst", result),
-        "current_stage":  "analyst_done",
+        "current_stage":  state.get("current_stage", "init") if stage_cancelled else "analyst_done",
+        "status":         "cancelled" if any_cancelled else state.get("status", "running"),
         "error_log":      new_error_log,
-        "needs_review":   state.get("needs_review", False) or (err is not None),
+        "needs_review":   state.get("needs_review", False) or (err is not None) or bool(llm_err),
     }
 
 
@@ -214,14 +223,22 @@ def modeler_node(state: GraphState) -> GraphState:
     new_error_log = list(state.get("error_log") or [])
     if err:
         new_error_log.append({"stage": "modeler", "error": err})
+    llm_err = ((result or {}).get("output") or {}).get("_llm_error") if isinstance(result, dict) else None
+    if llm_err:
+        new_error_log.append({"stage": "modeler", "error": str(llm_err)})
+    stage_cancelled = bool(isinstance(result, dict) and result.get("cancelled"))
+    any_cancelled = stage_cancelled or bool(
+        _CANCEL_EVENT.get() and _CANCEL_EVENT.get().is_set()  # type: ignore[union-attr]
+    )
 
     return {
         **state,
         "modeler_result": result or {},
         "metrics":        _update_stage_metrics(state, "modeler", result),
-        "current_stage":  "modeler_done",
+        "current_stage":  state.get("current_stage", "analyst_done") if stage_cancelled else "modeler_done",
+        "status":         "cancelled" if any_cancelled else state.get("status", "running"),
         "error_log":      new_error_log,
-        "needs_review":   state.get("needs_review", False) or (err is not None),
+        "needs_review":   state.get("needs_review", False) or (err is not None) or bool(llm_err),
     }
 
 
@@ -322,15 +339,19 @@ def writer_node(state: GraphState) -> GraphState:
     new_error_log = list(state.get("error_log") or [])
     if err:
         new_error_log.append({"stage": "writer", "error": err})
+    stage_cancelled = bool(isinstance(result, dict) and result.get("cancelled"))
+    any_cancelled = stage_cancelled or bool(
+        _CANCEL_EVENT.get() and _CANCEL_EVENT.get().is_set()  # type: ignore[union-attr]
+    )
 
     return {
         **state,
         "writer_result": result or {},
         "metrics":       _update_stage_metrics(state, "writer", result),
-        "current_stage": "writer_done",
-        "status":        "completed",
+        "current_stage": state.get("current_stage", "coder_done") if stage_cancelled else "writer_done",
+        "status":        "cancelled" if any_cancelled else "completed",
         "error_log":     new_error_log,
-        "needs_review":  state.get("needs_review", False) or (err is not None),
+        "needs_review":  state.get("needs_review", False) or (err is not None) or any_cancelled,
     }
 
 
@@ -532,7 +553,7 @@ def run_pipeline_stream(
 
     cancel_token = _CANCEL_EVENT.set(cancel_event)
     try:
-        with use_runtime_llm_config(llm_config):
+        with use_runtime_llm_config(llm_config), use_cancel_event(cancel_event):
             for update in graph.stream(state, config=run_cfg, stream_mode="updates"):
                 if not isinstance(update, dict):
                     continue
@@ -598,22 +619,23 @@ def run_pipeline_live(
     def _worker() -> None:
         token = _EVENT_CALLBACK.set(_cb)
         try:
-            for st in run_pipeline_stream(
-                problem_text,
-                human_feedback=human_feedback,
-                initial_state=initial_state,
-                data_files=data_files,
-                llm_config=llm_config,
-                execution_mode=execution_mode,
-                cancel_event=cancel_event,
-            ):
-                status = st.get("status")
-                if status == "cancelled":
-                    q.put(("cancelled", "用户已中止执行", st))
-                elif status == "paused":
-                    q.put(("paused", st.get("current_stage", ""), st))
-                else:
-                    q.put(("state", "", st))
+            with use_cancel_event(cancel_event):
+                for st in run_pipeline_stream(
+                    problem_text,
+                    human_feedback=human_feedback,
+                    initial_state=initial_state,
+                    data_files=data_files,
+                    llm_config=llm_config,
+                    execution_mode=execution_mode,
+                    cancel_event=cancel_event,
+                ):
+                    status = st.get("status")
+                    if status == "cancelled":
+                        q.put(("cancelled", "用户已中止执行", st))
+                    elif status == "paused":
+                        q.put(("paused", st.get("current_stage", ""), st))
+                    else:
+                        q.put(("state", "", st))
         except Exception:
             q.put(("error", traceback.format_exc(), None))
         finally:
@@ -623,8 +645,23 @@ def run_pipeline_live(
     worker = threading.Thread(target=_worker, daemon=True)
     worker.start()
 
+    cancel_seen_at: float | None = None
+    _CANCEL_GRACE_SEC = 0.8
+
     while True:
-        kind, payload, st = q.get()
+        try:
+            kind, payload, st = q.get(timeout=0.15)
+        except queue.Empty:
+            if cancel_event is not None and cancel_event.is_set():
+                now = time.monotonic()
+                if cancel_seen_at is None:
+                    cancel_seen_at = now
+                elif now - cancel_seen_at >= _CANCEL_GRACE_SEC:
+                    latest_state = {**latest_state, "status": "cancelled"}
+                    yield ("cancelled", "用户已安全中止当前任务（已中断等待）", latest_state)
+                    return
+            continue
+
         if kind == "done":
             break
         if kind in ("state", "paused", "cancelled"):

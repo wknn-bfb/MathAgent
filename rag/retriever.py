@@ -11,22 +11,48 @@ rag/retriever.py — 检索接口
   get_collection(name)                               → 懒加载 ChromaDB Collection
 """
 
+import os
 import pickle
 import sys
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+os.environ.setdefault("ANONYMIZED_TELEMETRY", "False")
+
 sys.path.insert(0, str(Path(__file__).parent.parent))
 import config
 
 import chromadb
+from chromadb.config import Settings as ChromaSettings
 from chromadb.utils.embedding_functions import SentenceTransformerEmbeddingFunction
 from rag.tokenizer import tokenize as _tokenize
 
 # Collection 名称常量（与 ingest.py 保持一致）
 COLLECTION_PROBLEMS = "cumcm_problems"
 COLLECTION_PAPERS   = "cumcm_papers"
+
+
+def resolve_embed_model_source(model_name: str) -> str:
+    """
+    Prefer locally cached HuggingFace snapshot to avoid 10-minute online HEAD retries
+    when huggingface.co is unreachable.
+    """
+    if Path(model_name).exists():
+        os.environ.setdefault("HF_HUB_OFFLINE", "1")
+        os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+        return model_name
+    try:
+        from huggingface_hub import snapshot_download
+
+        local_dir = snapshot_download(model_name, local_files_only=True)
+        if local_dir and Path(local_dir).exists():
+            os.environ.setdefault("HF_HUB_OFFLINE", "1")
+            os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+            return str(local_dir)
+    except Exception:
+        pass
+    return model_name
 
 
 # ── 懒加载：ChromaDB ─────────────────────────────────────────────────────────
@@ -38,15 +64,20 @@ def _get_embed_fn():
         device = "cuda" if torch.cuda.is_available() else "cpu"
     except ImportError:
         device = "cpu"
+    model_source = resolve_embed_model_source(config.EMBED_MODEL)
     return SentenceTransformerEmbeddingFunction(
-        model_name=config.EMBED_MODEL,
+        model_name=model_source,
         device=device,
     )
 
 
 @lru_cache(maxsize=1)
 def _get_chroma_client() -> chromadb.PersistentClient:
-    return chromadb.PersistentClient(path=config.CHROMA_PERSIST_DIR)
+    os.environ.setdefault("ANONYMIZED_TELEMETRY", "False")
+    return chromadb.PersistentClient(
+        path=config.CHROMA_PERSIST_DIR,
+        settings=ChromaSettings(anonymized_telemetry=False),
+    )
 
 
 def get_collection(collection_name: str):

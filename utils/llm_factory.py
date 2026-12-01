@@ -10,6 +10,7 @@ utils/llm_factory.py — 运行时 LLM 配置工厂（BYOK）、Token 统计与�
 from __future__ import annotations
 
 import contextvars
+import threading
 import time
 from contextlib import contextmanager
 from typing import Any
@@ -29,6 +30,34 @@ _RUNTIME_LLM_CFG: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
 _CURRENT_USAGE_TRACKER: contextvars.ContextVar["UsageTrackerCallback | None"] = (
     contextvars.ContextVar("mathagent_usage_tracker", default=None)
 )
+_CANCEL_EVENT: contextvars.ContextVar[threading.Event | None] = (
+    contextvars.ContextVar("mathagent_cancel_event", default=None)
+)
+
+
+class PipelineCancelledError(RuntimeError):
+    """Raised when an execution step is aborted via cancel_event."""
+
+
+def get_cancel_event() -> threading.Event | None:
+    return _CANCEL_EVENT.get()
+
+
+def is_cancelled(cancel_event: threading.Event | None = None) -> bool:
+    ev = cancel_event if cancel_event is not None else _CANCEL_EVENT.get()
+    return bool(ev is not None and ev.is_set())
+
+
+@contextmanager
+def use_cancel_event(cancel_event: threading.Event | None):
+    if cancel_event is None:
+        yield get_cancel_event()
+        return
+    token = _CANCEL_EVENT.set(cancel_event)
+    try:
+        yield cancel_event
+    finally:
+        _CANCEL_EVENT.reset(token)
 
 
 def get_runtime_llm_config() -> dict | None:
@@ -227,6 +256,8 @@ def create_chat_model(
     runtime_cfg: dict | None = None,
     temperature: float | None = None,
     max_tokens: int | None = None,
+    timeout: float = 90.0,
+    max_retries: int = 1,
 ):
     """创建与运行时配置及 Token 统计绑定的 LangChain ChatModel"""
     resolved = resolve_agent_config(agent_name, runtime_cfg)
@@ -241,6 +272,8 @@ def create_chat_model(
             "api_key":     resolved["api_key"] or None,
             "temperature": temp,
             "max_tokens":  max_tokens or 2000,
+            "timeout":     timeout,
+            "max_retries": max_retries,
         }
         if resolved.get("base_url"):
             kwargs["anthropic_api_url"] = resolved["base_url"]
@@ -252,6 +285,8 @@ def create_chat_model(
         "model":       resolved["model"],
         "api_key":     resolved["api_key"] or None,
         "temperature": temp,
+        "timeout":     timeout,
+        "max_retries": max_retries,
     }
     if resolved.get("base_url"):
         kwargs["base_url"] = resolved["base_url"]
@@ -267,7 +302,11 @@ def create_openai_client(agent_name: str, runtime_cfg: dict | None = None):
     from openai import OpenAI
 
     resolved = resolve_agent_config(agent_name, runtime_cfg)
-    kwargs: dict[str, Any] = {"api_key": resolved["api_key"] or None}
+    kwargs: dict[str, Any] = {
+        "api_key":     resolved["api_key"] or None,
+        "timeout":     60.0,
+        "max_retries": 1,
+    }
     if resolved.get("base_url"):
         kwargs["base_url"] = resolved["base_url"]
     return OpenAI(**kwargs), resolved["model"]
@@ -299,36 +338,61 @@ def test_llm_connection(agent_cfg: dict, agent_name: str = "analyst") -> dict[st
     start = time.time()
     wrapped = {agent_name: agent_cfg}
     resolved = resolve_agent_config(agent_name, wrapped)
+    resolved_meta = {
+        "provider": resolved.get("provider", ""),
+        "base_url": resolved.get("base_url", ""),
+        "model": resolved.get("model", ""),
+    }
+
     if not resolved.get("api_key"):
+        msg = "未提供 API Key"
         return {
             "ok": False,
             "latency_ms": 0,
             "model": resolved.get("model", ""),
             "provider": resolved.get("provider", ""),
             "is_multimodal": resolved.get("is_multimodal", False),
+            "multimodal": resolved.get("is_multimodal", False),
             "reply_preview": "",
-            "error": "未提供 API Key",
+            "message": msg,
+            "resolved": resolved_meta,
+            "error": msg,
         }
     try:
-        llm = create_chat_model(agent_name, runtime_cfg=wrapped, temperature=0.0, max_tokens=8)
+        llm = create_chat_model(
+            agent_name,
+            runtime_cfg=wrapped,
+            temperature=0.0,
+            max_tokens=8,
+            timeout=15.0,
+            max_retries=0,
+        )
         resp = llm.invoke("Reply with OK")
         content = getattr(resp, "content", str(resp))
+        preview = str(content).strip()[:60]
         return {
             "ok": True,
             "latency_ms": int((time.time() - start) * 1000),
             "model": resolved["model"],
             "provider": resolved["provider"],
             "is_multimodal": resolved["is_multimodal"],
-            "reply_preview": str(content).strip()[:60],
+            "multimodal": resolved["is_multimodal"],
+            "reply_preview": preview,
+            "message": f"连接成功 ({resolved['model']})：{preview}",
+            "resolved": resolved_meta,
             "error": "",
         }
     except Exception as e:
+        err_msg = str(e)
         return {
             "ok": False,
             "latency_ms": int((time.time() - start) * 1000),
             "model": resolved["model"],
             "provider": resolved["provider"],
             "is_multimodal": resolved["is_multimodal"],
+            "multimodal": resolved["is_multimodal"],
             "reply_preview": "",
-            "error": str(e),
+            "message": f"连接失败：{err_msg}",
+            "resolved": resolved_meta,
+            "error": err_msg,
         }

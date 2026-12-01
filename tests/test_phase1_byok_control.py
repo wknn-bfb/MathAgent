@@ -198,6 +198,53 @@ class TestStepByStepAndCancelPipeline(unittest.TestCase):
         self.assertEqual(last_ev[2]["current_stage"], "analyst_done")
         self.assertEqual(sys.modules["agents.modeler"].run_modeler.call_count, 0)
 
+    def test_cancel_event_detaches_blocked_worker_quickly(self):
+        import time
+        from graph.pipeline import run_pipeline_live
+
+        started = threading.Event()
+        release = threading.Event()
+        cancel_ev = threading.Event()
+
+        def _blocking_analyst(*args, **kwargs):
+            started.set()
+            release.wait(timeout=5.0)
+            return {"agent": "Analyst", "output": {"objectives": ["q1"]}}
+
+        sys.modules["agents.analyst"].run_analyst = _blocking_analyst
+
+        events = []
+        t0 = time.monotonic()
+
+        def _trigger_cancel():
+            started.wait(timeout=2.0)
+            cancel_ev.set()
+
+        t = threading.Thread(target=_trigger_cancel, daemon=True)
+        t.start()
+        try:
+            for ev in run_pipeline_live("题目", execution_mode="auto", cancel_event=cancel_ev):
+                events.append(ev)
+        finally:
+            release.set()
+
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 2.5)
+        self.assertEqual(events[-1][0], "cancelled")
+        self.assertEqual(events[-1][2]["status"], "cancelled")
+
+
+class TestOfflineEmbeddingCache(unittest.TestCase):
+    def test_resolve_embed_model_source_prefers_local_snapshot(self):
+        from rag.retriever import resolve_embed_model_source
+
+        src = resolve_embed_model_source("BAAI/bge-small-zh-v1.5")
+        self.assertTrue(len(src) > 0)
+        # On machines where the model snapshot is cached, it resolves directly to a local directory
+        import os
+        if os.path.isdir(src):
+            self.assertEqual(os.environ.get("HF_HUB_OFFLINE"), "1")
+
 
 class TestCoderCancellation(unittest.TestCase):
     def test_coder_stops_before_second_subquestion_on_cancel(self):

@@ -29,7 +29,7 @@ from mcp_server import (
     web_search      as _web_search,
     cleanup_session,
 )
-from utils.llm_factory import create_chat_model, track_usage, use_runtime_llm_config
+from utils.llm_factory import create_chat_model, get_cancel_event, track_usage, use_runtime_llm_config
 
 from langchain_core.tools import tool
 from langchain_core.messages import HumanMessage
@@ -592,6 +592,8 @@ def run_coder(
             "elapsed_ms":  int,
         }
     """
+    if cancel_event is None:
+        cancel_event = get_cancel_event()
     start      = time.time()
     prev_out   = (existing_coder_result or {}).get("output", {})
     prev_subs  = {
@@ -717,7 +719,7 @@ def run_coder(
 
             # ── 求解自检与一次定向修正 ──────────────────────────────────
             verified, verify_note = _verify_step_programmatic(step_result, has_data=has_data)
-            if not verified:
+            if not verified and not (cancel_event is not None and cancel_event.is_set()):
                 _log(f"  ⚠️  {step_label} 自检未通过：{verify_note}，尝试一次定向修正...")
                 fix_prompt = _build_verify_fix_prompt(
                     objective, verify_note, step_result.get("code", ""), step_result.get("stdout", "")

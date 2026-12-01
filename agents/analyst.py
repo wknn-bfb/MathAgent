@@ -22,7 +22,7 @@ sys.path.insert(0, str(ROOT))
 
 import config
 from rag.retriever import multi_query_retrieve, COLLECTION_PROBLEMS
-from utils.llm_factory import create_chat_model, track_usage, use_runtime_llm_config
+from utils.llm_factory import create_chat_model, is_cancelled, track_usage, use_runtime_llm_config
 
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
@@ -227,6 +227,22 @@ def run_analyst(
             on_event(line)
 
     with use_runtime_llm_config(llm_config), track_usage() as usage:
+        def _cancelled_return(partial_out: dict | None = None):
+            elapsed = int((time.time() - start) * 1000)
+            _log("收到中止信号，终止题目分析")
+            return {
+                "agent":       "Analyst",
+                "stage":       "problem_analysis",
+                "output":      partial_out or _validate_and_fill({}, []),
+                "cancelled":   True,
+                "tokens_used": usage.to_dict()["total_tokens"],
+                "usage":       usage.to_dict(),
+                "elapsed_ms":  elapsed,
+            }
+
+        if is_cancelled():
+            return _cancelled_return()
+
         # ── Step 1：快速拆解小问，获取 RAG 查询列表 ──────────────────────
         _log("Step 1：拆解小问目标...")
         decompose_chain = _build_decompose_chain()
@@ -237,15 +253,37 @@ def run_analyst(
         if feedback_note:
             enriched_problem += f"\n\n【人工补充指导】\n{feedback_note}"
 
+        fatal_llm_error = ""
         try:
             decompose_raw = decompose_chain.invoke({"problem_text": problem_text[:2000]})
             decompose_parsed = _parse_json_output(decompose_raw)
             objectives_for_rag = decompose_parsed.get("objectives", [])
         except Exception as e:
-            _log(f"  小问拆解失败（{e}），使用全文作为单一查询")
+            err_s = str(e)
+            _log(f"  小问拆解失败（{err_s}），使用全文作为单一查询")
             objectives_for_rag = [problem_text[:200]]
+            if any(tok in err_s for tok in ("401", "403", "Unsupported model", "Authentication", "invalid_request_error", "API Key")):
+                fatal_llm_error = err_s
+
+        if is_cancelled():
+            return _cancelled_return(_validate_and_fill({}, [], sub_questions=objectives_for_rag))
 
         _log(f"  拆解出 {len(objectives_for_rag)} 个小问目标")
+
+        if fatal_llm_error:
+            _log(f"  ❌ LLM 配置/认证异常，跳过后续检索与调用：{fatal_llm_error}")
+            output = _validate_and_fill({}, [], sub_questions=objectives_for_rag)
+            output["_llm_error"] = fatal_llm_error
+            elapsed_ms = int((time.time() - start) * 1000)
+            usage_dict = usage.to_dict()
+            return {
+                "agent":       "Analyst",
+                "stage":       "problem_analysis",
+                "output":      output,
+                "tokens_used": usage_dict["total_tokens"],
+                "usage":       usage_dict,
+                "elapsed_ms":  elapsed_ms,
+            }
 
         # ── Step 2：Multi-Query RAG 检索 ─────────────────────────────────
         _log("Step 2：Multi-Query RAG 检索...")
@@ -257,6 +295,9 @@ def run_analyst(
             _log(f"  RAG 检索失败（{e}），降级为无 RAG 模式")
             rag_hits    = []
             rag_sources = []
+
+        if is_cancelled():
+            return _cancelled_return(_validate_and_fill({}, rag_sources, sub_questions=objectives_for_rag))
 
         rag_context = _build_rag_context(rag_hits)
 

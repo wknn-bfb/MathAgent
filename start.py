@@ -41,6 +41,19 @@ def configure_runtime_env(api_port: int = 8000) -> dict[str, str]:
     npm_cache.mkdir(parents=True, exist_ok=True)
     env.setdefault("npm_config_cache", str(npm_cache))
     env["MATHAGENT_API_ORIGIN"] = f"http://127.0.0.1:{api_port}"
+    env.setdefault("ANONYMIZED_TELEMETRY", "False")
+
+    # Use offline HF cache immediately if embedding snapshot is already downloaded
+    try:
+        from huggingface_hub import snapshot_download
+        import config as _cfg
+
+        snap = snapshot_download(_cfg.EMBED_MODEL, local_files_only=True)
+        if snap and Path(snap).exists():
+            env.setdefault("HF_HUB_OFFLINE", "1")
+            env.setdefault("TRANSFORMERS_OFFLINE", "1")
+    except Exception:
+        pass
     return env
 
 
@@ -84,8 +97,13 @@ def main(argv: list[str] | None = None) -> int:
 
     env = configure_runtime_env(api_port=args.api_port)
     procs: list[tuple[str, subprocess.Popen]] = []
+    shutting_down = False
 
     def _shutdown(*_args) -> None:
+        nonlocal shutting_down
+        if shutting_down:
+            return
+        shutting_down = True
         print("\n[MathAgent] 正在停止服务...")
         for name, proc in reversed(procs):
             if proc.poll() is None:
@@ -136,16 +154,19 @@ def main(argv: list[str] | None = None) -> int:
             procs.append(("Next.js", ui_proc))
 
         print("\n[MathAgent Studio] 服务已运行，按 Ctrl+C 退出。")
-        while procs:
+        while procs and not shutting_down:
             for name, proc in procs:
                 code = proc.poll()
                 if code is not None:
+                    if shutting_down:
+                        return 0
                     print(f"[MathAgent] {name} 进程已退出（code={code}）")
                     _shutdown()
                     return code
-            time.sleep(0.6)
+            time.sleep(0.5)
     except KeyboardInterrupt:
         _shutdown()
+        return 0
     except Exception as exc:
         print(f"[MathAgent] 启动失败: {exc}")
         _shutdown()

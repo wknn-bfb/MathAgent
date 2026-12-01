@@ -220,6 +220,16 @@ def create_app(
                 cfg[field] = val
 
         result = test_llm_connection(cfg, agent_name=req.agent)
+        norm_message = (
+            result.get("message")
+            or (result.get("error") if not result.get("ok") else "")
+            or ("连接成功" if result.get("ok") else "连接失败")
+        )
+        norm_multimodal = bool(result.get("multimodal", result.get("is_multimodal", False)))
+        norm_resolved = result.get("resolved") or {
+            "provider": result.get("provider", ""),
+            "model": result.get("model", ""),
+        }
 
         tavily_key = (req.tavily_api_key or "").strip()
         tavily_status: dict[str, Any] = {
@@ -241,7 +251,13 @@ def create_app(
                 tavily_status["ok"] = False
                 tavily_status["message"] = f"Tavily 验证失败：{exc}"
 
-        return {**result, "tavily": tavily_status}
+        return {
+            **result,
+            "message": norm_message,
+            "multimodal": norm_multimodal,
+            "resolved": norm_resolved,
+            "tavily": tavily_status,
+        }
 
     # ── Sessions CRUD ────────────────────────────────────────────────────────
 
@@ -305,7 +321,7 @@ def create_app(
 
     @app.delete("/api/sessions/{session_id}")
     def api_delete_session(session_id: str) -> dict[str, Any]:
-        manager.cancel(session_id)
+        manager.cancel(session_id, store=session_store)
         deleted = session_store.delete_session(session_id)
         if not deleted:
             raise HTTPException(status_code=404, detail="会话不存在")
@@ -527,7 +543,7 @@ def create_app(
         session = session_store.get_session(session_id)
         if not session:
             raise HTTPException(status_code=404, detail="会话不存在")
-        cancelled = manager.cancel(session_id)
+        cancelled = manager.cancel(session_id, store=session_store)
         return {"ok": True, "cancelled": cancelled}
 
     @app.get("/api/sessions/{session_id}/events")

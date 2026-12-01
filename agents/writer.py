@@ -25,6 +25,7 @@ sys.path.insert(0, str(ROOT))
 import config
 from utils.llm_factory import (
     create_chat_model,
+    is_cancelled,
     is_writer_multimodal,
     resolve_agent_config,
     track_usage,
@@ -558,16 +559,31 @@ def run_writer(
 
         eff_note = feedback_note or writer_context.get("feedback_note", "")
 
-        # ── 依次生成完整论文核心章节 ──────────────────────────────────
-        abstract            = _generate_abstract(writer_context, llm, is_multimodal, verbose, on_event=on_event)
-        _log("生成问题重述与分析...")
-        problem_restatement = _generate_problem_restatement(writer_context, llm, feedback_note=eff_note)
-        assumptions_section = _generate_assumptions(writer_context, llm, verbose)
-        _log("生成符号说明表...")
-        notations_table     = _generate_notations_table(writer_context, llm)
-        _log("生成模型建立与求解...")
-        model_formulation   = _generate_model_formulation(writer_context, llm, feedback_note=eff_note)
-        result_analysis     = _generate_result_analysis(writer_context, llm, is_multimodal, verbose, on_event=on_event)
+        # ── 依次生成完整论文核心章节（支持每章间安全中止）──────────────────
+        abstract = problem_restatement = assumptions_section = notations_table = model_formulation = result_analysis = ""
+        section_jobs = [
+            ("abstract", lambda: _generate_abstract(writer_context, llm, is_multimodal, verbose, on_event=on_event)),
+            ("problem_restatement", lambda: (_log("生成问题重述与分析..."), _generate_problem_restatement(writer_context, llm, feedback_note=eff_note))[1]),
+            ("assumptions_section", lambda: _generate_assumptions(writer_context, llm, verbose)),
+            ("notations_table", lambda: (_log("生成符号说明表..."), _generate_notations_table(writer_context, llm))[1]),
+            ("model_formulation", lambda: (_log("生成模型建立与求解..."), _generate_model_formulation(writer_context, llm, feedback_note=eff_note))[1]),
+            ("result_analysis", lambda: _generate_result_analysis(writer_context, llm, is_multimodal, verbose, on_event=on_event)),
+        ]
+        section_outputs: dict[str, str] = {}
+        was_cancelled = False
+        for sec_name, sec_fn in section_jobs:
+            if is_cancelled():
+                was_cancelled = True
+                _log(f"收到中止信号，停止撰写后续章节（已止步于 {sec_name}）")
+                break
+            section_outputs[sec_name] = sec_fn()
+
+        abstract            = section_outputs.get("abstract", "")
+        problem_restatement = section_outputs.get("problem_restatement", "")
+        assumptions_section = section_outputs.get("assumptions_section", "")
+        notations_table     = section_outputs.get("notations_table", "")
+        model_formulation   = section_outputs.get("model_formulation", "")
+        result_analysis     = section_outputs.get("result_analysis", "")
 
     elapsed_ms = int((time.time() - start) * 1000)
     _log(f"完成，耗时 {elapsed_ms}ms")
@@ -592,6 +608,7 @@ def run_writer(
             "result_analysis":     result_analysis,
             "mode":                mode,
         },
+        "cancelled":   was_cancelled,
         "tokens_used": tokens_used,
         "usage":       usage_dict,
         "elapsed_ms":  elapsed_ms,

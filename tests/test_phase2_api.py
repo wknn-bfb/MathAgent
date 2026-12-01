@@ -385,6 +385,56 @@ class TestPhase2API(unittest.TestCase):
         final = self.client.get(f"/api/sessions/{sid}").json()["session"]
         self.assertEqual(final["status"], "cancelled")
 
+    def test_cancel_detaches_stubborn_blocked_worker_quickly(self):
+        # Fast detach threshold so test finishes cleanly under 1s
+        fast_mgr = SessionRunManager(cancel_detach_seconds=0.25)
+        app = create_app(
+            store=self.store,
+            run_manager=fast_mgr,
+            export_root=self._tmp_dir / "exports",
+        )
+        client = TestClient(app)
+
+        s_res = client.post(
+            "/api/sessions",
+            json={"title": "阻塞强退测试", "problem_text": "阻塞测试"},
+        )
+        sid = s_res.json()["session"]["id"]
+
+        started = threading.Event()
+        release = threading.Event()
+
+        def _blocked_forever(problem_text, **kwargs):
+            started.set()
+            # Intentionally ignore cancel_event and block synchronously until released
+            release.wait(timeout=5.0)
+            yield ("log", "late message after detach", {})
+
+        try:
+            with patch("api.runner.run_pipeline_live", side_effect=_blocked_forever):
+                client.post(f"/api/sessions/{sid}/run", json={"execution_mode": "auto"})
+                self.assertTrue(started.wait(timeout=2.0))
+                t0 = time.monotonic()
+                c_res = client.post(f"/api/sessions/{sid}/cancel")
+                self.assertEqual(c_res.status_code, 200)
+                self.assertTrue(c_res.json()["cancelled"])
+
+                # Poll briefly until force-detach marks status=cancelled
+                status = "running"
+                for _ in range(30):
+                    cur = client.get(f"/api/sessions/{sid}").json()
+                    status = cur["session"]["status"]
+                    if status == "cancelled" and not cur["active"]:
+                        break
+                    time.sleep(0.05)
+
+                elapsed = time.monotonic() - t0
+                self.assertEqual(status, "cancelled")
+                self.assertLess(elapsed, 1.5)
+        finally:
+            release.set()
+            fast_mgr.wait_for(sid, timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

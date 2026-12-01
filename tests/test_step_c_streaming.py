@@ -92,12 +92,5 @@ class TestLangGraphResumeAndLiveStream(unittest.TestCase):
         self.assertEqual(self.calls[0][1].get("feedback_note"), "请用 NSGA-II")
 
 
-class TestGradioAppBuild(unittest.TestCase):
-    def test_build_app_succeeds(self):
-        from app.app import build_app
-        demo = build_app()
-        self.assertIsNotNone(demo)
-
-
 if __name__ == "__main__":
     unittest.main(verbosity=2)

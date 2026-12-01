@@ -22,7 +22,7 @@ sys.path.insert(0, str(ROOT))
 
 import config
 from rag.retriever import hybrid_retrieve, COLLECTION_PAPERS
-from utils.llm_factory import create_chat_model, track_usage, use_runtime_llm_config
+from utils.llm_factory import create_chat_model, is_cancelled, track_usage, use_runtime_llm_config
 
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
@@ -266,10 +266,28 @@ def run_modeler(
     analyst_output = analyst_result.get("output", {})
 
     with use_runtime_llm_config(llm_config), track_usage() as usage:
+        def _cancelled_return(sources: list[str] | None = None):
+            _log("收到中止信号，终止建模推荐")
+            return {
+                "agent":       "Modeler",
+                "stage":       "model_selection",
+                "output":      _validate_and_fill({}, sources or []),
+                "cancelled":   True,
+                "tokens_used": usage.to_dict()["total_tokens"],
+                "usage":       usage.to_dict(),
+                "elapsed_ms":  int((time.time() - start) * 1000),
+            }
+
+        if is_cancelled():
+            return _cancelled_return()
+
         # ── Step 1：构建检索查询 ───────────────────────────────────────
         _log("Step 1：构建 Hybrid Search 查询...")
         queries = _build_search_queries(analyst_output)
         _log(f"  查询词（{len(queries)} 个）：{queries[:3]}")
+
+        if is_cancelled():
+            return _cancelled_return()
 
         # ── Step 2：Hybrid Search RAG ─────────────────────────────────
         _log("Step 2：Hybrid Search RAG 检索（论文库）...")
@@ -281,6 +299,9 @@ def run_modeler(
             _log(f"  RAG 检索失败（{e}），降级为无 RAG 模式")
             rag_hits    = []
             rag_sources = []
+
+        if is_cancelled():
+            return _cancelled_return(rag_sources)
 
         rag_context = _build_rag_context(rag_hits)
 

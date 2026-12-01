@@ -70,6 +70,7 @@ export default function HomePage() {
   const [llmConfig, setLlmConfig] = useState<LlmConfigState>(createEmptyLlmConfig);
   const [byokOpen, setByokOpen] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
@@ -95,6 +96,7 @@ export default function HomePage() {
     setCurrentSession(session);
     setProblemDraft(session.problem_text || "");
     setExecutionMode(session.execution_mode || "auto");
+    setCancelling(false);
     if (jumpToStageTab) {
       setActiveTab(stageToTab(session.current_stage));
     }
@@ -179,12 +181,29 @@ export default function HomePage() {
         }
       };
 
-      es.addEventListener("state", (ev) => handleStatePayload((ev as MessageEvent).data));
+      es.addEventListener("state", (ev) => {
+        handleStatePayload((ev as MessageEvent).data);
+        try {
+          const parsed = JSON.parse((ev as MessageEvent).data);
+          const st = parsed.state || {};
+          const llmErr =
+            st.analyst_result?.output?._llm_error ||
+            st.modeler_result?.output?._llm_error ||
+            st.writer_result?.output?._error;
+          if (llmErr) {
+            setErrorBanner(`模型调用异常（请检查右上角「配置 API Key」）：${llmErr}`);
+          }
+        } catch {
+          // ignore
+        }
+      });
       es.addEventListener("paused", (ev) => {
+        setCancelling(false);
         handleStatePayload((ev as MessageEvent).data, "paused");
         refreshSessionsList().catch(() => {});
       });
       es.addEventListener("cancelled", (ev) => {
+        setCancelling(false);
         handleStatePayload((ev as MessageEvent).data, "cancelled", false);
         refreshSessionsList().catch(() => {});
       });
@@ -200,6 +219,7 @@ export default function HomePage() {
         }
       });
       es.addEventListener("done", () => {
+        setCancelling(false);
         es.close();
         eventSourceRef.current = null;
         openSession(sessionId, false).catch(() => {});
@@ -325,8 +345,14 @@ export default function HomePage() {
   };
 
   const handleCancel = async () => {
-    if (!currentSession) return;
-    await cancelPipeline(currentSession.id);
+    if (!currentSession || cancelling) return;
+    setCancelling(true);
+    try {
+      await cancelPipeline(currentSession.id);
+    } catch (err) {
+      setCancelling(false);
+      setErrorBanner(err instanceof Error ? err.message : "中止失败");
+    }
   };
 
   const isBusy = currentSession?.status === "running";
@@ -353,6 +379,7 @@ export default function HomePage() {
           executionMode={executionMode}
           llmConfig={llmConfig}
           terminalOpen={terminalOpen}
+          cancelling={cancelling}
           onSelectTab={setActiveTab}
           onChangeMode={setExecutionMode}
           onRunAll={handleRunAll}

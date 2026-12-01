@@ -119,9 +119,6 @@ MathAgent/
 │   ├── data_loader.py         # PDF 文本提取与 CSV/XLSX/MAT EDA
 │   └── exporter.py            # .md / .tex / .docx / figures 打包导出
 │
-├── app/
-│   └── app.py                 # Gradio 传统版 Web 前端（保留兼容）
-│
 ├── start.py                   # 前后端一键启动脚本（FastAPI + Next.js）
 ├── scripts/dev.ps1            # Windows PowerShell 启动脚本
 │
@@ -133,7 +130,9 @@ MathAgent/
 │   ├── test_pipeline.py
 │   ├── test_mcp.py
 │   ├── test_retrieval.py
-│   └── test_app.py
+│   ├── test_phase1_byok_control.py
+│   ├── test_phase2_api.py
+│   └── test_phase5_e2e.py
 │
 ├── data/
 │   ├── problems/              # 历年赛题 PDF（2015–2024，45 道）
@@ -175,8 +174,6 @@ Windows PowerShell 也可直接运行：
 ```
 
 启动后访问 `http://127.0.0.1:3000` 打开 Next.js 工作台（FastAPI 后端运行在 `http://127.0.0.1:8000`）。
-
-> 若仅需旧版 Gradio 界面，仍可运行 `python app/app.py`（默认 `http://127.0.0.1:7860`）。
 
 ### 4. 配置模型密钥（BYOK）与使用
 
